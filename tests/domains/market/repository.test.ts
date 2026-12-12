@@ -4,6 +4,7 @@ import {
 	buildMarketPulse,
 	createMarketRepository,
 	emptyMarketPulse,
+	MARKET_QUERY,
 	type MarketSnapshotRow,
 } from "../../../src/domains/market/repository";
 import { gqlCacheKey } from "../../../src/infra/cache-key";
@@ -99,6 +100,41 @@ const buildContext = (cacheSeed?: string) => {
 		context,
 	};
 };
+
+it.skipIf(process.env.RUN_DATABASE_CONTRACT_INTEGRATION !== "1")(
+	"projects only the declared market row fields, including the pre-window changes",
+	async () => {
+		const { DatabasePool } = await import("../../../src/infra/db-pool");
+		const { createDatabaseExecutor } = await import("../../../src/infra/database");
+		const pool = new DatabasePool({ connectionString: process.env.DATABASE_URL!, max: 1 });
+		try {
+			const executor = createDatabaseExecutor(undefined, () => pool.connect());
+			const result = await executor.query<{ market_rows: MarketSnapshotRow[] }>(MARKET_QUERY, [
+				2026,
+				1,
+				null,
+				null,
+			]);
+			const rows = result.rows[0]!.market_rows;
+			expect(rows.length).toBeGreaterThan(0);
+			expect(Object.keys(rows[0]!).sort()).toEqual(Object.keys(baseRow("2026-08-01", 1)).sort());
+			const prior = rows.find((row) => row.previous_price !== null);
+			expect(prior).toBeDefined();
+			expect(prior!.first_observed_date < prior!.snapshot_date).toBe(true);
+			const before = await executor.query<{ market_rows: MarketSnapshotRow[] }>(MARKET_QUERY, [
+				2026,
+				1,
+				prior!.snapshot_date,
+				new Date(new Date(prior!.captured_at).getTime() - 1).toISOString(),
+			]);
+			expect(before.rows[0]!.market_rows.some((row) => row.element_id === prior!.element_id)).toBe(
+				false
+			);
+		} finally {
+			await pool.end();
+		}
+	}
+);
 
 describe("buildMarketPulse", () => {
 	it("returns an honest no-observation response", () => {

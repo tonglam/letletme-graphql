@@ -247,3 +247,4 @@ jobs:
           tests/infra/read-model-client.test.ts
           tests/infra/database-contract.test.ts
           tests/domains/public-league-trends/database-contract.integration.test.ts
+          tests/domains/market/repository.test.ts
