@@ -80,8 +80,8 @@ const readNegativeEntryCache = async (context: GraphQLContext, id: number): Prom
 			countEntryAdmission("negative_hit");
 			return true;
 		}
-	} catch (error) {
-		context.logger.warn({ err: error, id }, "FPL entry negative cache unavailable");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "FPL entry negative cache unavailable");
 	}
 	return false;
 };
@@ -94,8 +94,8 @@ const writeNegativeEntryCache = async (context: GraphQLContext, id: number): Pro
 			FPL_ENTRY_NEGATIVE_SENTINEL,
 			FPL_ENTRY_NEGATIVE_TTL_SECONDS
 		);
-	} catch (error) {
-		context.logger.warn({ err: error, id }, "FPL entry negative cache write failed");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "FPL entry negative cache write failed");
 	}
 };
 
@@ -147,21 +147,24 @@ const readEnrichedTransferCache = async (
 	let cached: string | null;
 	try {
 		cached = await context.redis.get(key);
-	} catch (error) {
-		context.logger.warn({ err: error, key }, "Failed to read enriched transfer cache");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "Failed to read enriched transfer cache");
 		return null;
 	}
 	if (cached === null) return null;
 	try {
 		const parsed: unknown = JSON.parse(cached);
 		if (isEntryGameweekTransfersArray(parsed)) return parsed;
-	} catch (error) {
-		context.logger.warn({ err: error, key }, "Malformed enriched transfer cache");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "Malformed enriched transfer cache");
 	}
 	try {
 		await context.redis.del(key);
-	} catch (error) {
-		context.logger.warn({ err: error, key }, "Failed to evict enriched transfer cache");
+	} catch {
+		context.logger.warn(
+			{ requestId: context.requestId },
+			"Failed to evict enriched transfer cache"
+		);
 	}
 	return null;
 };
@@ -172,8 +175,8 @@ const readRawTransferCache = async (
 ): Promise<string | null> => {
 	try {
 		return await context.redis.get(key);
-	} catch (error) {
-		context.logger.warn({ err: error, key }, "Failed to read transfer history cache");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "Failed to read transfer history cache");
 		return null;
 	}
 };
@@ -480,7 +483,7 @@ async function loadEventTeamIds(
 		return result;
 	} catch (error) {
 		context.logger.error(
-			{ err: error, eventId, playerIds },
+			{ requestId: context.requestId, eventId, playerCount: playerIds.length },
 			"Failed to load event-scoped player teams"
 		);
 		throw error instanceof Error
@@ -510,9 +513,9 @@ async function buildLiveMapForEvents(
 	let publications = new Map<number, LivePublicationReadV2>();
 	try {
 		publications = await readLivePublicationsV2(context, eventIds);
-	} catch (error) {
+	} catch {
 		context.logger.warn(
-			{ err: error, eventCount: eventIds.length },
+			{ requestId: context.requestId, eventCount: eventIds.length },
 			"Live Points V2 historical projection unavailable"
 		);
 	}
@@ -579,12 +582,9 @@ const entriesServiceBase = {
 		let stored: Entry | null;
 		try {
 			stored = await entriesRepository.getEntryById(context, id);
-		} catch (error) {
+		} catch {
 			countEntryAdmission("unavailable");
-			context.logger.error(
-				{ err: error, id, requestId: context.requestId },
-				"Entry database lookup failed"
-			);
+			context.logger.error({ requestId: context.requestId }, "Entry database lookup failed");
 			return recordEntryLookup({
 				status: "UNAVAILABLE",
 				entry: null,
@@ -626,12 +626,9 @@ const entriesServiceBase = {
 		let result: FplEntryLookupResult;
 		try {
 			result = await admission;
-		} catch (error) {
+		} catch {
 			countEntryAdmission("unavailable");
-			context.logger.error(
-				{ err: error, id, requestId: context.requestId },
-				"FPL entry lookup failed"
-			);
+			context.logger.error({ requestId: context.requestId }, "FPL entry lookup failed");
 			return recordEntryLookup({
 				status: "UNAVAILABLE",
 				entry: null,
@@ -654,7 +651,7 @@ const entriesServiceBase = {
 		if (result.status === "unavailable") {
 			countEntryAdmission("unavailable");
 			context.logger.warn(
-				{ id, reason: result.reason, requestId: context.requestId },
+				{ requestId: context.requestId, reason: result.reason },
 				"FPL entry lookup dependency unavailable"
 			);
 			return recordEntryLookup({
@@ -673,7 +670,7 @@ const entriesServiceBase = {
 		if (!persistence.ok) {
 			countEntryAdmission("persistence_failed");
 			context.logger.warn(
-				{ id, reason: persistence.reason, requestId: context.requestId },
+				{ requestId: context.requestId, reason: persistence.reason },
 				"FPL entry lookup persistence enqueue failed"
 			);
 		}

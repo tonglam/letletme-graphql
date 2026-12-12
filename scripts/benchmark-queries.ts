@@ -18,8 +18,9 @@ import type { GraphQLContext } from "../src/graphql/context";
 import { schema } from "../src/graphql/schema";
 import { validateDatabaseContract } from "../src/infra/database-contract";
 import { database } from "../src/infra/database";
+import { closeDbPool } from "../src/infra/db-pool";
 import { logger } from "../src/infra/logger";
-import { connectRedis, getRedis } from "../src/infra/redis";
+import { closeRedis, connectRedis, getRateLimitRedis, getRedis } from "../src/infra/redis";
 import { ReadModelClient } from "../src/infra/read-model-client";
 
 /* ------------------------------------------------------------------ */
@@ -29,7 +30,6 @@ import { ReadModelClient } from "../src/infra/read-model-client";
 type BenchmarkResult = {
 	domain: string;
 	query: string;
-	variables: Record<string, unknown>;
 	iterations: number;
 	timeoutMs: number;
 	samplesMs: number[];
@@ -93,8 +93,6 @@ const resolveExternalOutputFile = (value: string | null): string | null => {
 	}
 	return candidate;
 };
-
-const benchmarkOutputFile = resolveExternalOutputFile(BENCHMARK_OUTPUT_FILE);
 
 const nowIso = (): string => new Date().toISOString();
 
@@ -249,7 +247,7 @@ async function runTimedOperation(
 				status: "ERROR",
 				ms: null,
 				resultCount: null,
-				error: "Unexpected multipart GraphQL response",
+				error: "MULTIPART_RESPONSE",
 			};
 		}
 
@@ -259,7 +257,9 @@ async function runTimedOperation(
 				status: "ERROR",
 				ms: null,
 				resultCount: null,
-				error: body.errors.map((e) => e.message).join("; "),
+				error: body.errors.every((e) => e.extensions?.code === "TOURNAMENT_INSIGHTS_NOT_READY")
+					? "TOURNAMENT_INSIGHTS_NOT_READY"
+					: "GRAPHQL_ERROR",
 			};
 		}
 
@@ -275,7 +275,7 @@ async function runTimedOperation(
 			status: isTimeout ? "TIMEOUT" : "ERROR",
 			ms: null,
 			resultCount: null,
-			error: e instanceof Error ? e.message : String(e),
+			error: isTimeout ? "TIMEOUT" : "EXECUTION_ERROR",
 		};
 	} finally {
 		if (timeoutId) clearTimeout(timeoutId);
@@ -353,7 +353,7 @@ async function discoverIds(seasonId: number): Promise<{
 	if (!row) throw new Error("Unable to discover benchmark identifiers");
 	const numberOrNull = (value: number | null): number | null =>
 		value === null ? null : Number(value);
-	const result = {
+	return {
 		eventId: numberOrNull(row.event_id),
 		playerId: numberOrNull(row.player_id),
 		entryId: numberOrNull(row.entry_id),
@@ -366,9 +366,6 @@ async function discoverIds(seasonId: number): Promise<{
 		entryEventEntryId: numberOrNull(row.entry_event_entry_id),
 		playerStatEventId: numberOrNull(row.player_stat_event_id),
 	};
-
-	logger.info(result, "Discovered sample IDs");
-	return result;
 }
 
 /* ------------------------------------------------------------------ */
@@ -722,9 +719,14 @@ function buildQueries(ids: Awaited<ReturnType<typeof discoverIds>>): QueryDefini
 
 async function runBenchmark(): Promise<void> {
 	logger.info("Starting benchmark...");
+	const benchmarkOutputFile = resolveExternalOutputFile(BENCHMARK_OUTPUT_FILE);
 
 	// Bootstrap
 	const contract = await validateDatabaseContract(database);
+	// ioredis prints the endpoint to stderr if no error listener is installed.
+	for (const client of [getRedis(), getRateLimitRedis()]) {
+		client.on("error", () => logger.warn("Benchmark Redis connection failed"));
+	}
 	await connectRedis();
 	const redis = createReadOnlyRedis(getRedis());
 	const context: GraphQLContext = {
@@ -736,7 +738,7 @@ async function runBenchmark(): Promise<void> {
 		// fails before the resolver and cannot produce operation evidence.
 		dataRevision: contract.datasetRevision,
 		redis,
-		logger,
+		logger: logger.child({}, { level: "silent" }),
 	};
 
 	const apollo = new ApolloServer<GraphQLContext>({ schema });
@@ -754,7 +756,7 @@ async function runBenchmark(): Promise<void> {
 		? allQueries.filter((query) => query.name === BENCHMARK_QUERY_FILTER)
 		: allQueries;
 	if (queries.length === 0) {
-		throw new Error(`No benchmark query matched BENCHMARK_QUERY_FILTER=${BENCHMARK_QUERY_FILTER}`);
+		throw new Error("No benchmark query matched the filter");
 	}
 
 	const results: BenchmarkResult[] = [];
@@ -776,7 +778,6 @@ async function runBenchmark(): Promise<void> {
 		const result: BenchmarkResult = {
 			domain: q.domain,
 			query: q.name,
-			variables: q.variables,
 			iterations: BENCHMARK_ITERATIONS,
 			timeoutMs: QUERY_TIMEOUT_MS,
 			samplesMs: [],
@@ -844,7 +845,7 @@ async function runBenchmark(): Promise<void> {
 	console.log("Postgres:  read-only Data Platform");
 	console.log(
 		`Mode:      read-only Redis, ${BENCHMARK_ITERATIONS} samples/query${
-			BENCHMARK_QUERY_FILTER ? `, filter=${BENCHMARK_QUERY_FILTER}` : ""
+			BENCHMARK_QUERY_FILTER ? `, filter=${queries[0].name}` : ""
 		}${BENCHMARK_FRESH_CACHE ? ", fresh-cache" : ""}`
 	);
 	console.log(`Timeout:   ${QUERY_TIMEOUT_MS} ms/query sample`);
@@ -901,9 +902,8 @@ async function runBenchmark(): Promise<void> {
 			totalQueries: results.length,
 			iterations: BENCHMARK_ITERATIONS,
 			timeoutMs: QUERY_TIMEOUT_MS,
-			queryFilter: BENCHMARK_QUERY_FILTER,
+			queryFilter: BENCHMARK_QUERY_FILTER ? queries[0].name : null,
 			freshCache: BENCHMARK_FRESH_CACHE,
-			benchmarkEntryId: BENCHMARK_ENTRY_ID,
 			redisMode: "read-only",
 		},
 		summary: {
@@ -919,7 +919,7 @@ async function runBenchmark(): Promise<void> {
 
 	if (benchmarkOutputFile) {
 		await Bun.write(benchmarkOutputFile, JSON.stringify(report, null, 2));
-		console.log(`\nJSON report saved outside the repository: ${benchmarkOutputFile}\n`);
+		console.log("\nJSON report saved outside the repository.\n");
 	} else {
 		console.log(
 			"\nJSON report was not written; set BENCHMARK_OUTPUT_FILE to an absolute path outside the repository to persist it.\n"
@@ -927,7 +927,9 @@ async function runBenchmark(): Promise<void> {
 	}
 }
 
-runBenchmark().catch((err) => {
-	logger.error({ err }, "Benchmark failed");
-	process.exit(1);
-});
+runBenchmark()
+	.then(() => Promise.all([closeRedis(), closeDbPool()]))
+	.catch(() => {
+		logger.error("Benchmark failed");
+		process.exit(1);
+	});
