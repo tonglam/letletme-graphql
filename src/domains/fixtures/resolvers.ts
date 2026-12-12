@@ -26,15 +26,16 @@ const getEventByIdMemoized = async (
 	return event;
 };
 
-const teamsMemo = new WeakMap<GraphQLContext, Map<number, Team>>();
+const teamsMemo = new WeakMap<object, Promise<Map<number, Team>>>();
 
 const getTeamById = async (context: GraphQLContext, teamId: number): Promise<Team | null> => {
-	let memo = teamsMemo.get(context);
+	const scope = context.requestScope ?? context;
+	let memo = teamsMemo.get(scope);
 	if (!memo) {
-		memo = await buildFixtureTeamMap(context);
-		teamsMemo.set(context, memo);
+		memo = buildFixtureTeamMap(context);
+		teamsMemo.set(scope, memo);
 	}
-	return memo.get(teamId) ?? null;
+	return (await memo).get(teamId) ?? null;
 };
 
 type FixturesArgs = {

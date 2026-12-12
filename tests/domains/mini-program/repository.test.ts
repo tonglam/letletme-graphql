@@ -21,6 +21,16 @@ const makeContext = (hash: Record<string, string>): GraphQLContext =>
 	}) as unknown as GraphQLContext;
 
 describe("miniProgramRepository.getMiniProgramNotice", () => {
+	it("keeps the empty notice when Redis is unavailable", async () => {
+		const ctx = makeContext({});
+		Object.assign(ctx.redis, {
+			hgetall: async () => {
+				throw new Error("offline");
+			},
+		});
+		await expect(miniProgramRepository.getMiniProgramNotice(ctx)).resolves.toBe("");
+	});
+
 	it("returns empty string when hash is empty", async () => {
 		const ctx = makeContext({});
 		await expect(miniProgramRepository.getMiniProgramNotice(ctx)).resolves.toBe("");

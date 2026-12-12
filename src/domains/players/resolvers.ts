@@ -15,22 +15,19 @@ import type {
 import { Position } from "./repository";
 import { playersService } from "./service";
 
-const teamsMemo = new WeakMap<GraphQLContext, Map<number, Team | null>>();
+const teamsMemo = new WeakMap<object, Promise<Map<number, Team>>>();
 
 const getTeamByIdMemoized = async (
 	context: GraphQLContext,
 	teamId: number
 ): Promise<Team | null> => {
-	let memo = teamsMemo.get(context);
+	const scope = context.requestScope ?? context;
+	let memo = teamsMemo.get(scope);
 	if (!memo) {
-		const map = await buildTeamMap(context);
-		const entries = Array.from(map.entries()).map(
-			([id, team]) => [id, team as Team | null] as [number, Team | null]
-		);
-		memo = new Map(entries);
-		teamsMemo.set(context, memo);
+		memo = buildTeamMap(context);
+		teamsMemo.set(scope, memo);
 	}
-	return memo.get(teamId) ?? null;
+	return (await memo).get(teamId) ?? null;
 };
 
 const playersForEventMemo = new WeakMap<GraphQLContext, Map<string, Player | null>>();
