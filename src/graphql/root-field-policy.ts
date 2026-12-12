@@ -209,6 +209,8 @@ for (const [field, current] of registry) {
 }
 
 const lightweightFields = [
+	"teams",
+	"miniProgramNotice",
 	"event",
 	"events",
 	"eventFixtures",
