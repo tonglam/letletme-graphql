@@ -53,6 +53,12 @@ const graphqlRequestOutcomes = new Counter({
 	labelNames: GRAPHQL_REQUEST_OUTCOME_LABELS,
 });
 
+// Ops needs a baseline for every numerator and denominator series, even
+// when a release has served no errors yet.
+for (const result of ["ok", "rate_limited", "graphql_error", "client_error", "server_error"]) {
+	graphqlRequestOutcomes.labels(result).inc(0);
+}
+
 const graphqlDeprecatedSchemaUsages = new Counter({
 	name: "graphql_deprecated_schema_usages_total",
 	help: "Executable GraphQL requests using a deprecated executable schema symbol",

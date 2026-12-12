@@ -28,7 +28,7 @@ import {
 	retryRateLimitTelemetryPersistenceFailureMarkers,
 	summarizeRateLimitTotals,
 } from "../../src/infra/rate-limit-observability";
-import { GRAPHQL_REQUEST_OUTCOME_LABELS } from "../../src/infra/metrics";
+import { GRAPHQL_REQUEST_OUTCOME_LABELS, metrics } from "../../src/infra/metrics";
 
 describe("rate-limit observability privacy", () => {
 	it("creates a stable twelve-character HMAC fingerprint", () => {
@@ -173,6 +173,17 @@ rate_limit_telemetry_overflows_total{policy="graphql-v4"} 3
 
 	it("exports GraphQL outcomes with only one controlled result dimension", () => {
 		expect(GRAPHQL_REQUEST_OUTCOME_LABELS).toEqual(["result"]);
+	});
+
+	it("exposes zero GraphQL outcome counters before the first request", async () => {
+		const rendered = await metrics.registry.getSingleMetricAsString(
+			"graphql_request_outcomes_total"
+		);
+		for (const result of ["ok", "rate_limited", "graphql_error", "client_error", "server_error"]) {
+			expect(rendered.split("\n")).toContain(
+				`graphql_request_outcomes_total{result="${result}"} 0`
+			);
+		}
 	});
 
 	it("waits for an overflow marker during bounded shutdown flush", async () => {
