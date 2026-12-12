@@ -75,6 +75,69 @@ describe("fixturesRepository over canonical snapshots", () => {
 		});
 	});
 
+	for (const [state, started, finishedProvisional, finished, showScore] of [
+		["scheduled", false, false, false, false],
+		["in progress", true, false, false, false],
+		["provisional", true, true, false, true],
+		["final", true, false, true, true],
+	] as const) {
+		it(`matches the current-event schedule across filters when ${state}`, async () => {
+			const core = buildTestCoreData(2);
+			const target = core.fixtures[10]!;
+			Object.assign(target, {
+				started,
+				finishedProvisional,
+				finished,
+				teamHScore: 2,
+				teamAScore: 0,
+			});
+			const context = buildSnapshotContext(new TestRedis(buildCorePublication("2627", 7, core)));
+			const expected = (await fixturesRepository.getEventFixtures(context, 2))[0]!;
+			expect(expected).toMatchObject({
+				id: target.id,
+				teamHScore: showScore ? 2 : null,
+				teamAScore: showScore ? 0 : null,
+			});
+			for (const filter of [
+				null,
+				{ id: target.id },
+				{ teamId: target.teamAId },
+				{ eventId: 2 },
+				{ finished },
+			]) {
+				const rows = await fixturesRepository.listFixtures(context, filter, 50, 0);
+				expect(rows.find((row) => row.id === target.id)).toEqual(expected);
+			}
+			expect(target.teamHScore).toBe(2);
+		});
+	}
+
+	it("only hides current scores when a page spans two gameweeks", async () => {
+		const core = buildTestCoreData(2);
+		for (const fixture of core.fixtures.slice(9, 11)) {
+			Object.assign(fixture, { started: true, teamHScore: 0, teamAScore: 1 });
+		}
+		const context = buildSnapshotContext(new TestRedis(buildCorePublication("2627", 7, core)));
+		const page = await fixturesResolvers.Query.fixtures(
+			undefined,
+			{ offset: 9, limit: 2 },
+			context
+		);
+		expect(page.map((f) => [f.eventId, f.teamHScore, f.teamAScore])).toEqual([
+			[1, 0, 1],
+			[2, null, null],
+		]);
+	});
+
+	it("does not treat an unassigned fixture as current when there is no current event", async () => {
+		const core = buildTestCoreData(null);
+		const fixture = core.fixtures[0]!;
+		Object.assign(fixture, { eventId: null, teamHScore: 0, teamAScore: 0 });
+		const context = buildSnapshotContext(new TestRedis(buildCorePublication("2627", 7, core)));
+		const rows = await fixturesRepository.listFixtures(context, { id: fixture.id }, 1, 0);
+		expect(rows[0]).toMatchObject({ eventId: null, teamHScore: 0, teamAScore: 0 });
+	});
+
 	it("returns an empty list for invalid event IDs without reading Redis", async () => {
 		const context = buildSnapshotContext(new TestRedis());
 		await expect(fixturesRepository.getEventFixtures(context, 0)).resolves.toEqual([]);

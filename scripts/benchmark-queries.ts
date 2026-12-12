@@ -32,15 +32,7 @@ type BenchmarkResult = {
 	query: string;
 	iterations: number;
 	timeoutMs: number;
-	samplesMs: number[];
-	medianMs: number | null;
-	p95Ms: number | null;
-	minMs: number | null;
-	maxMs: number | null;
-	status: "OK" | "ERROR" | "TIMEOUT" | "PARTIAL";
-	resultCount: number | null;
-	error: string | null;
-};
+} & ReturnType<typeof summarizeQuery>;
 
 type QueryDefinition = {
 	domain: string;
@@ -52,7 +44,7 @@ type QueryDefinition = {
 
 type TimedOperationResult =
 	| { status: "OK"; ms: number; resultCount: number | null; error: null }
-	| { status: "ERROR" | "TIMEOUT"; ms: null; resultCount: null; error: string };
+	| { status: "ERROR" | "TIMEOUT" | "NOT_READY"; ms: null; resultCount: null; error: string };
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -140,7 +132,68 @@ const percentile = (values: number[], pct: number): number | null => {
 	return sorted[Math.min(Math.max(index, 0), sorted.length - 1)];
 };
 
-const formatMs = (value: number | null): string => (value !== null ? value.toFixed(1) : "N/A");
+export const formatMs = (value: number | null): string =>
+	value !== null ? value.toFixed(1) : "N/A";
+
+export function summarizeQuery(samples: readonly TimedOperationResult[]) {
+	const successful = samples.filter((sample) => sample.status === "OK");
+	const samplesMs = successful.map((sample) => sample.ms);
+	const failures = samples.filter((sample) => sample.status !== "OK");
+	const sampleCounts = {
+		ok: samplesMs.length,
+		error: failures.filter((s) => s.status === "ERROR").length,
+		timeout: failures.filter((s) => s.status === "TIMEOUT").length,
+		notReady: failures.filter((s) => s.status === "NOT_READY").length,
+	};
+	const status: TimedOperationResult["status"] | "PARTIAL" = sampleCounts.ok
+		? failures.length
+			? "PARTIAL"
+			: "OK"
+		: sampleCounts.notReady && sampleCounts.notReady === samples.length
+			? "NOT_READY"
+			: sampleCounts.timeout && sampleCounts.timeout === samples.length
+				? "TIMEOUT"
+				: "ERROR";
+	return {
+		status,
+		sampleCounts,
+		samplesMs,
+		medianMs: percentile(samplesMs, 50),
+		p95Ms: percentile(samplesMs, 95),
+		minMs: samplesMs.length ? Math.min(...samplesMs) : null,
+		maxMs: samplesMs.length ? Math.max(...samplesMs) : null,
+		resultCount: successful.at(-1)?.resultCount ?? null,
+		error: failures.length
+			? failures
+					.slice(0, 3)
+					.map((s) => s.error)
+					.join(", ")
+			: null,
+	};
+}
+
+export function summarizeBenchmark(rows: readonly ReturnType<typeof summarizeQuery>[]) {
+	const samples = rows.flatMap((r) => r.samplesMs);
+	const count = (status: ReturnType<typeof summarizeQuery>["status"]) =>
+		rows.filter((r) => r.status === status).length;
+	const sampleCounts = { ok: samples.length, error: 0, timeout: 0, notReady: 0 };
+	for (const row of rows) {
+		sampleCounts.error += row.sampleCounts.error;
+		sampleCounts.timeout += row.sampleCounts.timeout;
+		sampleCounts.notReady += row.sampleCounts.notReady;
+	}
+	return {
+		okQueries: count("OK"),
+		partialQueries: count("PARTIAL"),
+		failedQueries: count("ERROR"),
+		timedOutQueries: count("TIMEOUT"),
+		notReadyQueries: count("NOT_READY"),
+		sampleCounts,
+		totalSamples: samples.length,
+		medianMs: percentile(samples, 50),
+		p95Ms: percentile(samples, 95),
+	};
+}
 
 const WRITE_COMMANDS = new Set([
 	"del",
@@ -253,13 +306,14 @@ async function runTimedOperation(
 
 		const body = response.body.singleResult;
 		if (body.errors && body.errors.length > 0) {
+			const notReady = body.errors.every(
+				(e) => e.extensions?.code === "TOURNAMENT_INSIGHTS_NOT_READY"
+			);
 			return {
-				status: "ERROR",
+				status: notReady ? "NOT_READY" : "ERROR",
 				ms: null,
 				resultCount: null,
-				error: body.errors.every((e) => e.extensions?.code === "TOURNAMENT_INSIGHTS_NOT_READY")
-					? "TOURNAMENT_INSIGHTS_NOT_READY"
-					: "GRAPHQL_ERROR",
+				error: notReady ? "TOURNAMENT_INSIGHTS_NOT_READY" : "GRAPHQL_ERROR",
 			};
 		}
 
@@ -729,17 +783,21 @@ async function runBenchmark(): Promise<void> {
 	}
 	await connectRedis();
 	const redis = createReadOnlyRedis(getRedis());
-	const context: GraphQLContext = {
+	const createContext = (iteration?: number): GraphQLContext => ({
+		requestScope: {},
 		data: new ReadModelClient(database, contract.currentSeason),
 		database,
 		currentSeason: contract.currentSeason,
 		// Entry-scoped reads, including public transfer history, use the same
 		// revisioned cache keys as the runtime. Without this value the benchmark
 		// fails before the resolver and cannot produce operation evidence.
-		dataRevision: contract.datasetRevision,
+		dataRevision:
+			BENCHMARK_FRESH_CACHE && iteration !== undefined
+				? `${contract.datasetRevision}.benchmark-${iteration + 1}`
+				: contract.datasetRevision,
 		redis,
 		logger: logger.child({}, { level: "silent" }),
-	};
+	});
 
 	const apollo = new ApolloServer<GraphQLContext>({ schema });
 	await apollo.start();
@@ -761,12 +819,12 @@ async function runBenchmark(): Promise<void> {
 
 	const results: BenchmarkResult[] = [];
 
-	// Warm-up: run all queries once to prime any lazy connections
+	// Warm one operation without sharing its request-scoped caches with the measured samples.
 	logger.info("Priming connections with a warm-up query...");
 	try {
 		await apollo.executeOperation(
 			{ query: "query Warmup { currentEventInfo { currentEvent } }" },
-			{ contextValue: context }
+			{ contextValue: createContext() }
 		);
 	} catch {
 		// ignore
@@ -775,52 +833,17 @@ async function runBenchmark(): Promise<void> {
 	for (const q of queries) {
 		logger.info({ domain: q.domain, query: q.name }, "Benchmarking query");
 
-		const result: BenchmarkResult = {
+		const samples: TimedOperationResult[] = [];
+		for (let i = 0; i < BENCHMARK_ITERATIONS; i++) {
+			samples.push(await runTimedOperation(apollo, createContext(i), q));
+		}
+		results.push({
 			domain: q.domain,
 			query: q.name,
 			iterations: BENCHMARK_ITERATIONS,
 			timeoutMs: QUERY_TIMEOUT_MS,
-			samplesMs: [],
-			medianMs: null,
-			p95Ms: null,
-			minMs: null,
-			maxMs: null,
-			status: "OK",
-			resultCount: null,
-			error: null,
-		};
-
-		const failures: TimedOperationResult[] = [];
-		for (let i = 0; i < BENCHMARK_ITERATIONS; i++) {
-			if (BENCHMARK_FRESH_CACHE) {
-				// Keep each sample on a revisioned cache namespace so repeated
-				// measurements exercise the cold resolver path. The read-only Redis
-				// proxy below prevents these synthetic writes from reaching Redis.
-				context.dataRevision = `${contract.datasetRevision}.benchmark-${i + 1}`;
-			}
-			const sample = await runTimedOperation(apollo, context, q);
-			if (sample.status === "OK") {
-				result.samplesMs.push(sample.ms);
-				result.resultCount = sample.resultCount;
-			} else {
-				failures.push(sample);
-			}
-		}
-
-		result.medianMs = percentile(result.samplesMs, 50);
-		result.p95Ms = percentile(result.samplesMs, 95);
-		result.minMs = result.samplesMs.length > 0 ? Math.min(...result.samplesMs) : null;
-		result.maxMs = result.samplesMs.length > 0 ? Math.max(...result.samplesMs) : null;
-
-		if (failures.length > 0) {
-			result.status = result.samplesMs.length > 0 ? "PARTIAL" : failures[0].status;
-			result.error = failures
-				.slice(0, 3)
-				.map((failure) => failure.error)
-				.join("; ");
-		}
-
-		results.push(result);
+			...summarizeQuery(samples),
+		});
 	}
 
 	await apollo.stop();
@@ -839,7 +862,7 @@ async function runBenchmark(): Promise<void> {
 
 	// Console output
 	console.log(`\n${"=".repeat(100)}`);
-	console.log("GRAPHQL QUERY BENCHMARK RESULTS");
+	console.log("GRAPHQL QUERY BENCHMARK RESULTS (direct Apollo execution, excludes HTTP)");
 	console.log(`Timestamp: ${nowIso()}`);
 	console.log("Redis:     configured primary read-only endpoint (address redacted)");
 	console.log("Postgres:  read-only Data Platform");
@@ -873,30 +896,31 @@ async function runBenchmark(): Promise<void> {
 	}
 
 	// Summary
-	const okQueries = results.filter((r) => r.status === "OK").length;
-	const partialQueries = results.filter((r) => r.status === "PARTIAL").length;
-	const failedQueries = results.length - okQueries - partialQueries;
-	const totalSamples = results.reduce((sum, r) => sum + r.samplesMs.length, 0);
-	const totalMedianMs = results.reduce((sum, r) => sum + (r.medianMs ?? 0), 0);
-	const totalP95Ms = results.reduce((sum, r) => sum + (r.p95Ms ?? 0), 0);
+	const summary = summarizeBenchmark(results);
+	const { sampleCounts } = summary;
 
 	console.log(`\n${"=".repeat(100)}`);
 	console.log("SUMMARY");
 	console.log("=".repeat(100));
 	console.log(`Total queries:      ${results.length}`);
 	console.log(`Iterations/query:   ${BENCHMARK_ITERATIONS}`);
-	console.log(`Collected samples:  ${totalSamples}`);
-	console.log(`OK queries:         ${okQueries} / ${results.length}`);
-	console.log(`Partial queries:    ${partialQueries} / ${results.length}`);
-	console.log(`Failed queries:     ${failedQueries} / ${results.length}`);
-	console.log(`Avg median time:    ${(totalMedianMs / results.length).toFixed(1)} ms`);
-	console.log(`Avg p95 time:       ${(totalP95Ms / results.length).toFixed(1)} ms`);
+	console.log(
+		`Collected samples:  ${summary.totalSamples} successful, ${sampleCounts.error} errors, ${sampleCounts.timeout} timed out, ${sampleCounts.notReady} not ready`
+	);
+	console.log(`OK queries:         ${summary.okQueries} / ${results.length}`);
+	console.log(`Partial queries:    ${summary.partialQueries} / ${results.length}`);
+	console.log(`Failed queries:     ${summary.failedQueries} / ${results.length}`);
+	console.log(`Timed out queries:  ${summary.timedOutQueries} / ${results.length}`);
+	console.log(`Not ready queries:  ${summary.notReadyQueries} / ${results.length}`);
+	console.log(`Median (ms):        ${formatMs(summary.medianMs)}`);
+	console.log(`P95 (ms):           ${formatMs(summary.p95Ms)}`);
 	console.log("=".repeat(100));
 
 	// Write JSON report
 	const report = {
 		meta: {
 			timestamp: nowIso(),
+			execution: "apollo-direct",
 			databaseMode: "read-only",
 			datasetRevision: contract.datasetRevision,
 			totalQueries: results.length,
@@ -906,14 +930,7 @@ async function runBenchmark(): Promise<void> {
 			freshCache: BENCHMARK_FRESH_CACHE,
 			redisMode: "read-only",
 		},
-		summary: {
-			okQueries,
-			partialQueries,
-			failedQueries,
-			totalSamples,
-			avgMedianMs: totalMedianMs / results.length,
-			avgP95Ms: totalP95Ms / results.length,
-		},
+		summary,
 		results,
 	};
 
@@ -927,9 +944,11 @@ async function runBenchmark(): Promise<void> {
 	}
 }
 
-runBenchmark()
-	.then(() => Promise.all([closeRedis(), closeDbPool()]))
-	.catch(() => {
-		logger.error("Benchmark failed");
-		process.exit(1);
-	});
+if (import.meta.main) {
+	runBenchmark()
+		.then(() => Promise.all([closeRedis(), closeDbPool()]))
+		.catch(() => {
+			logger.error("Benchmark failed");
+			process.exit(1);
+		});
+}
