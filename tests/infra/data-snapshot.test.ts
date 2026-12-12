@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { createGraphQLApolloServer } from "../../src/graphql/runtime-execution";
+import { writeQueryCache } from "../../src/infra/query-cache";
 import type { DataPublicationManifest } from "../../src/infra/data-publication";
 import {
 	coreDatasetRevision,
@@ -6,6 +8,9 @@ import {
 	getCoreEventSnapshot,
 	getCoreFixtureSnapshot,
 	getCoreDataSnapshot,
+	getCoreTeamSnapshot,
+	getCoreLiveIdentitySnapshot,
+	getTeamSelectionCoreSnapshot,
 } from "../../src/infra/data-snapshot";
 import {
 	buildCorePublication,
@@ -16,6 +21,183 @@ import {
 } from "../helpers/data-publication";
 
 const uuid = "10000000-0000-4000-8000-000000000009";
+
+const pgCore = (revision: number, id?: string) => {
+	const core = buildTestCoreData(1);
+	const { manifest } = buildCorePublication("2627", revision, core);
+	const publicationId = id ?? manifest.publicationId;
+	return {
+		...core,
+		fixtures: core.fixtures.map(toPublicationFixture),
+		authority_count: "1",
+		publication_id: publicationId,
+		revision: String(revision),
+		manifest: { ...manifest, publicationId },
+		source_checked_at: manifest.sourceCheckedAt,
+	};
+};
+
+describe("Core authority without a Redis manifest", () => {
+	const seven = pgCore(7);
+	const eight = pgCore(8);
+	const request = (...rows: unknown[]) => {
+		const redis = new TestRedis();
+		const context = buildSnapshotContext(redis, {
+			databaseQuery: async () => ({ rows: [rows.shift()] }),
+		});
+		delete context.dataRevision;
+		context.requestScope = {};
+		return { context, redis, rows };
+	};
+
+	it("reuses the validated PostgreSQL Core for all projections and Apollo clones", async () => {
+		const { context, rows } = request(seven, eight);
+		await getCoreDataSnapshot(context);
+		const projections = await Promise.all([
+			getCoreEventSnapshot({ ...context }),
+			getCoreTeamSnapshot(context),
+			getCoreLiveIdentitySnapshot(context),
+			getCoreFixtureSnapshot(context),
+			getTeamSelectionCoreSnapshot(context),
+		]);
+		expect(projections.map((p) => p.revision)).toEqual(["7", "7", "7", "7", "7"]);
+		expect(rows).toHaveLength(1);
+	});
+
+	it("keeps the first successful targeted identity when only the revision is requested", async () => {
+		const { context, rows } = request(seven, eight);
+		const copy = { ...context };
+		await getCoreTeamSnapshot(context);
+		expect(await getCoreDatasetRevision(copy)).toBe("core-7");
+		expect(copy.dataRevision).toBe("core-7");
+		expect(rows).toHaveLength(1);
+	});
+
+	for (const [first, next] of [
+		[getCoreTeamSnapshot, getCoreDataSnapshot],
+		[getCoreEventSnapshot, getCoreTeamSnapshot],
+		[getCoreLiveIdentitySnapshot, getCoreFixtureSnapshot],
+		[getCoreTeamSnapshot, getCoreLiveIdentitySnapshot],
+		[getCoreEventSnapshot, getTeamSelectionCoreSnapshot],
+	] as const) {
+		it(`rejects a switch from ${first.name} to ${next.name} without caching a default`, async () => {
+			const { context, redis } = request(seven, eight);
+			const copy = { ...context };
+			expect((await first(context)).revision).toBe("7");
+			await expect(next(copy)).rejects.toMatchObject({
+				extensions: { code: "DEPENDENCY_UNAVAILABLE" },
+			});
+			expect(context.dataRevision).toBe("core-7");
+			expect(await writeQueryCache(context, "test", "null", 60)).toBe(false);
+			expect(redis.setCalls).toHaveLength(0);
+		});
+	}
+
+	it("checks publication ID even for equal revisions and keeps independent requests separate", async () => {
+		const { context } = request(seven, pgCore(7, uuid));
+		await getCoreTeamSnapshot(context);
+		await expect(getCoreEventSnapshot(context)).rejects.toThrow();
+		expect((await getCoreTeamSnapshot(request(eight).context)).revision).toBe("8");
+	});
+
+	it("never replaces an existing Core cache revision with a different PG revision", async () => {
+		const { context } = request(eight);
+		context.dataRevision = "core-7";
+		await expect(getCoreTeamSnapshot(context)).rejects.toMatchObject({
+			extensions: { code: "DEPENDENCY_UNAVAILABLE" },
+		});
+		expect(context.dataRevision).toBe("core-7");
+	});
+
+	it("keeps a full response coherent when PG advances before a targeted read", async () => {
+		const { context, rows } = request(seven, eight);
+		const full = await getCoreDataSnapshot(context);
+		const server = createGraphQLApolloServer();
+		try {
+			const result = await server.executeOperation(
+				{ query: "{ players(limit: 1) { id } coreEventContext { revision } }" },
+				{ contextValue: context }
+			);
+			expect(result.body.kind).toBe("single");
+			if (result.body.kind !== "single") throw new Error("Expected a single response");
+			expect(result.body.singleResult.errors).toBeUndefined();
+			expect(result.body.singleResult.data).toMatchObject({
+				players: [{ id: full.players[0]!.id }],
+				coreEventContext: { revision: "7" },
+			});
+			expect(rows).toHaveLength(1);
+		} finally {
+			await server.stop();
+		}
+	});
+
+	it("ignores an invalid first PG result and accepts matching targeted reads", async () => {
+		const { context } = request({ ...seven, authority_count: "0" }, eight, eight);
+		await expect(getCoreTeamSnapshot(context)).rejects.toThrow();
+		expect((await getCoreLiveIdentitySnapshot(context)).revision).toBe("8");
+		expect((await getCoreEventSnapshot(context)).revision).toBe("8");
+	});
+
+	it("does not force a valid targeted read to reuse a failed full load", async () => {
+		const { context } = request({ ...seven, fixtures: [] }, eight);
+		await expect(getCoreDataSnapshot(context)).rejects.toThrow();
+		expect((await getCoreTeamSnapshot(context)).revision).toBe("8");
+	});
+
+	for (const reverse of [false, true]) {
+		it(`binds by successful completion across in-flight projections (reverse = ${reverse})`, async () => {
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const context = buildSnapshotContext(new TestRedis(), {
+				databaseQuery: async (sql) => {
+					if (String(sql).includes("FROM fpl.events") === reverse) {
+						started.resolve();
+						await release.promise;
+						return { rows: [eight] };
+					}
+					return { rows: [seven] };
+				},
+			});
+			context.requestScope = {};
+			delete context.dataRevision;
+			const slow = reverse ? getCoreEventSnapshot(context) : getCoreTeamSnapshot(context);
+			await started.promise;
+			const fast = reverse
+				? getCoreTeamSnapshot({ ...context })
+				: getCoreEventSnapshot({ ...context });
+			expect((await fast).revision).toBe("7");
+			release.resolve();
+			await expect(slow).rejects.toMatchObject({ extensions: { code: "DEPENDENCY_UNAVAILABLE" } });
+		});
+	}
+
+	it("keeps a valid Redis manifest when full item decoding fails", async () => {
+		const { context, redis } = request(eight);
+		const published = buildCorePublication("2627", 7);
+		for (const [key, value] of published.store) redis.values.set(key, value);
+		redis.values.delete(published.manifest.items.find((item) => item.name === "players")!.key);
+		await expect(getCoreDataSnapshot(context)).rejects.toThrow();
+	});
+
+	it("does not return a successful Apollo response after a caught conflict", async () => {
+		const { context } = request(seven, eight);
+		await getCoreTeamSnapshot(context);
+		await getCoreEventSnapshot(context).catch(() => null);
+		const server = createGraphQLApolloServer();
+		try {
+			const result = await server.executeOperation(
+				{ query: "{ teams { id } }" },
+				{ contextValue: context }
+			);
+			expect(result.body.kind).toBe("single");
+			if (result.body.kind !== "single") throw new Error("Expected a single response");
+			expect(result.body.singleResult.data ?? null).toBeNull();
+			expect(result.body.singleResult.errors?.[0]?.extensions?.code).toBe("DEPENDENCY_UNAVAILABLE");
+		} finally {
+			await server.stop();
+		}
+	});
+});
 
 describe("typed Data snapshots", () => {
 	it("loads the fixture schedule from only the Core teams and fixtures items", async () => {

@@ -1,4 +1,5 @@
 import type { GraphQLContext } from "../graphql/context";
+import { corePublicationConflict } from "./data-snapshot-publication-pins";
 
 export const QUERY_CACHE_TTL_SECONDS = Object.freeze({
 	LIVE: 10,
@@ -19,6 +20,7 @@ export const writeQueryCache = async (
 	if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds <= 0) {
 		throw new Error("GraphQL query cache TTL must be a positive integer");
 	}
+	if (corePublicationConflict(context)) return false;
 	try {
 		await context.redis.set(key, value, "EX", ttlSeconds);
 		return true;

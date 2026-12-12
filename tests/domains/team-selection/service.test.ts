@@ -102,6 +102,7 @@ describe("Team Selection desk policy", () => {
 		);
 		const player = core.players[0]!;
 		const context = buildSnapshotContext(redis, {
+			dataRevision: "core-9",
 			databaseQuery: async (sql) => {
 				if (String(sql).includes("latest_date")) {
 					return {
@@ -157,6 +158,7 @@ describe("Team Selection desk policy", () => {
 			})
 		);
 		const context = buildSnapshotContext(redis, {
+			dataRevision: "core-10",
 			databaseQuery: async () => {
 				throw new Error("market unavailable");
 			},

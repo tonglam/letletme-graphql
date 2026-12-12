@@ -493,6 +493,7 @@ describe("Live Points V2 projection", () => {
 		let databaseCalls = 0;
 		const result = await calcLivePointsByEntryV2(
 			buildSnapshotContext(redis, {
+				dataRevision: "core-8",
 				databaseQuery: async () => {
 					databaseCalls += 1;
 					throw new Error("Historical live roster must not query mutable snapshot scope");

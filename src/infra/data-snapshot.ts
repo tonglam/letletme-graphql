@@ -8,6 +8,7 @@ import {
 	type DataPublicationManifest,
 } from "./data-publication";
 import {
+	bindCoreIdentity,
 	bindCoreRevision,
 	readPinnedCorePublicationItems,
 	reserveCorePublicationPin,
@@ -189,7 +190,12 @@ export type CoreEventSnapshot = Readonly<{
 	selectionRules?: CoreSelectionRules | null;
 }>;
 
-const coreSnapshotMemo = new WeakMap<object, Promise<CoreDataSnapshot>>();
+// Only a completed, validated load can supply other projections. A failed or
+// pending full load must not block a valid targeted read.
+const coreSnapshotMemo = new WeakMap<
+	object,
+	{ loading: Promise<CoreDataSnapshot>; ready?: CoreDataSnapshot }
+>();
 const coreFixtureSnapshotMemo = new WeakMap<object, Promise<CoreFixtureSnapshot>>();
 const coreEventSnapshotMemo = new WeakMap<object, Promise<CoreEventSnapshot>>();
 const coreTeamSnapshotMemo = new WeakMap<object, Promise<CoreTeamSnapshot>>();
@@ -1356,7 +1362,7 @@ export const getCoreDataSnapshot = (context: GraphQLContext): Promise<CoreDataSn
 	const existing = coreSnapshotMemo.get(requestScope);
 	if (existing) {
 		context.coreSnapshotMemoStatus = "hit";
-		return bindCoreRevision(context, existing);
+		return bindCoreRevision(context, existing.loading);
 	}
 	context.coreSnapshotMemoStatus = "miss";
 	const publication = reserveCorePublicationPin(context, "publication").publication!;
@@ -1371,8 +1377,12 @@ export const getCoreDataSnapshot = (context: GraphQLContext): Promise<CoreDataSn
 		);
 		return loadCoreSnapshotFromPostgres(context, expectedManifest);
 	})();
-	coreSnapshotMemo.set(requestScope, load);
-	return bindCoreRevision(context, load);
+	const loading = bindCoreRevision(context, load).then((snapshot) => {
+		coreSnapshotMemo.set(requestScope, { loading, ready: snapshot });
+		return snapshot;
+	});
+	coreSnapshotMemo.set(requestScope, { loading });
+	return loading;
 };
 
 /** Load the same coherent core publication, including official selection rules. */
@@ -1383,6 +1393,8 @@ export const getTeamSelectionCoreSnapshot = (
 	const existing = teamSelectionCoreSnapshotMemo.get(requestScope);
 	if (existing) return bindCoreRevision(context, existing);
 	const load = (async (): Promise<CoreDataSnapshot> => {
+		const full = coreSnapshotMemo.get(requestScope)?.ready;
+		if (full?.source === "postgres") return full;
 		const publication = await readPinnedCorePublicationItems(
 			context,
 			TEAM_SELECTION_CORE_PUBLICATION_ITEMS
@@ -1410,6 +1422,8 @@ export const getCoreFixtureSnapshot = (context: GraphQLContext): Promise<CoreFix
 	const existing = coreFixtureSnapshotMemo.get(requestScope);
 	if (existing) return bindCoreRevision(context, existing);
 	const load = (async (): Promise<CoreFixtureSnapshot> => {
+		const full = coreSnapshotMemo.get(requestScope)?.ready;
+		if (full) return projectCoreFixtureSnapshot(full);
 		const publication = await readPinnedCorePublicationItems(context, ["teams", "fixtures"]);
 		const snapshot = publication ? publicationCoreFixtureSnapshot(publication) : null;
 		if (snapshot) return snapshot;
@@ -1428,6 +1442,10 @@ export const getCoreEventSnapshot = (context: GraphQLContext): Promise<CoreEvent
 	const existing = coreEventSnapshotMemo.get(requestScope);
 	if (existing) return bindCoreRevision(context, existing);
 	const load = (async (): Promise<CoreEventSnapshot> => {
+		// Only the full PostgreSQL result includes selection rules. The Redis
+		// event projection still needs the separate immutable rules item.
+		const full = coreSnapshotMemo.get(requestScope)?.ready;
+		if (full?.source === "postgres") return full;
 		const publication = await readPinnedCorePublicationItems(context, [
 			"events",
 			"currentEventId",
@@ -1451,6 +1469,8 @@ export const getCoreTeamSnapshot = (context: GraphQLContext): Promise<CoreTeamSn
 	const existing = coreTeamSnapshotMemo.get(requestScope);
 	if (existing) return bindCoreRevision(context, existing);
 	const load = (async (): Promise<CoreTeamSnapshot> => {
+		const full = coreSnapshotMemo.get(requestScope)?.ready;
+		if (full) return full;
 		const publication = await readPinnedCorePublicationItems(context, ["teams"]);
 		const snapshot = publication ? publicationCoreTeamSnapshot(publication) : null;
 		if (snapshot) return snapshot;
@@ -1473,6 +1493,8 @@ export const getCoreLiveIdentitySnapshot = (
 	const existing = coreLiveIdentitySnapshotMemo.get(requestScope);
 	if (existing) return bindCoreRevision(context, existing);
 	const load = (async (): Promise<CoreLiveIdentitySnapshot> => {
+		const full = coreSnapshotMemo.get(requestScope)?.ready;
+		if (full) return full;
 		const publication = await readPinnedCorePublicationItems(context, ["teams", "players"]);
 		const snapshot = publication ? publicationCoreLiveIdentitySnapshot(publication) : null;
 		if (snapshot) return snapshot;
@@ -1520,7 +1542,14 @@ export const coreDatasetRevision = (snapshot: CoreDataSnapshot): string =>
  * unversioned or synthetic authority.
  */
 export const getCoreDatasetRevision = async (context: GraphQLContext): Promise<string> => {
-	const manifest = await reserveCorePublicationPin(context, "manifest").manifest;
-	if (manifest) return `core-${manifest.revision}`;
+	const pin = reserveCorePublicationPin(context, "manifest");
+	if (pin.identity) return bindCoreIdentity(context, pin.identity);
+	const manifest = await pin.manifest;
+	if (manifest)
+		return bindCoreIdentity(context, {
+			seasonCode: manifest.seasonCode,
+			publicationId: manifest.publicationId,
+			revision: String(manifest.revision),
+		});
 	return coreDatasetRevision(await getCoreDataSnapshot(context));
 };

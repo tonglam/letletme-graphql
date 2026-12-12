@@ -1,6 +1,6 @@
+import { GraphQLError } from "graphql";
 import type { GraphQLContext } from "../graphql/context";
 import {
-	readDataPublication,
 	readDataPublicationItemsAtManifest,
 	readDataPublicationItemsObserved,
 	readDataPublicationManifest,
@@ -22,19 +22,52 @@ export const TEAM_SELECTION_CORE_PUBLICATION_ITEMS = [
 	"selectionRules",
 ] as const;
 
+type CoreIdentity = Readonly<{ seasonCode: string; publicationId: string; revision: string }>;
+
 type CorePublicationPin = {
 	manifest: Promise<DataPublicationManifest | null>;
 	publication?: Promise<DataPublication | null>;
+	identity?: CoreIdentity;
+	conflict?: GraphQLError;
 };
 
 const corePublicationPinMemo = new WeakMap<object, CorePublicationPin>();
 
-export const bindCoreRevision = <T extends { revision: string }>(
+export const corePublicationConflict = (context: GraphQLContext): GraphQLError | undefined =>
+	corePublicationPinMemo.get(context.requestScope ?? context)?.conflict;
+
+// Compare and bind synchronously after validation. Concurrent PostgreSQL reads
+// can finish in either order, and Apollo may use a shallow context copy.
+export const bindCoreIdentity = (context: GraphQLContext, snapshot: CoreIdentity): string => {
+	const pin = reserveCorePublicationPin(context, "manifest");
+	if (pin.conflict) throw pin.conflict;
+	const { seasonCode, publicationId, revision } = snapshot;
+	const expected = pin.identity;
+	const datasetRevision = `core-${revision}`;
+	if (
+		seasonCode !== context.currentSeason.seasonCode ||
+		(context.dataRevision?.match(/^core-\d+$/) && context.dataRevision !== datasetRevision) ||
+		(expected &&
+			(expected.seasonCode !== seasonCode ||
+				expected.publicationId !== publicationId ||
+				expected.revision !== revision))
+	) {
+		pin.conflict = new GraphQLError("Core publication changed during execution", {
+			extensions: { code: "DEPENDENCY_UNAVAILABLE" },
+		});
+		throw pin.conflict;
+	}
+	pin.identity ??= { seasonCode, publicationId, revision };
+	context.dataRevision ??= datasetRevision;
+	return datasetRevision;
+};
+
+export const bindCoreRevision = <T extends CoreIdentity>(
 	context: GraphQLContext,
 	loading: Promise<T>
 ): Promise<T> =>
 	loading.then((snapshot) => {
-		context.dataRevision ??= `core-${snapshot.revision}`;
+		bindCoreIdentity(context, snapshot);
 		return snapshot;
 	});
 
@@ -60,10 +93,10 @@ export const reserveCorePublicationPin = (
 		seasonCode: context.currentSeason.seasonCode,
 	};
 	if (mode === "publication") {
-		const publication = readDataPublication(context.redis, scope, CORE_PUBLICATION_ITEMS);
+		const read = readDataPublicationItemsObserved(context.redis, scope, CORE_PUBLICATION_ITEMS);
 		const pin: CorePublicationPin = {
-			publication,
-			manifest: publication.then((value) => value?.manifest ?? null),
+			publication: read.then((value) => value.publication),
+			manifest: read.then((value) => value.observedManifest),
 		};
 		corePublicationPinMemo.set(requestScope, pin);
 		return pin;
