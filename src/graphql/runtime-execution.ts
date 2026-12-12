@@ -10,6 +10,7 @@ import depthLimit from "graphql-depth-limit";
 import { sanitizeGraphQLMultipartChunk, sanitizeGraphQLResponseBody } from "../http/graphql-error";
 import { ExecutionScope } from "../infra/execution-scope";
 import { createDatabaseExecutor } from "../infra/database";
+import { corePublicationConflict } from "../infra/data-snapshot-publication-pins";
 import { ReadModelClient } from "../infra/read-model-client";
 import { env } from "../infra/env";
 import { logger } from "../infra/logger";
@@ -47,7 +48,15 @@ export const createGraphQLApolloServer = (): ApolloServer<GraphQLContext> =>
 						async didEncounterErrors(): Promise<void> {
 							executionHadErrors = true;
 						},
-						async willSendResponse(): Promise<void> {
+						async willSendResponse({ contextValue, response }): Promise<void> {
+							// A domain may handle a dependency failure as a partial result.
+							// A mixed Core authority invalidates the entire execution.
+							const conflict = corePublicationConflict(contextValue);
+							if (conflict) {
+								response.http.status = 503;
+								response.body = { kind: "single", singleResult: { errors: [conflict] } };
+								return;
+							}
 							// Global deprecated symbols are committed only after Apollo has
 							// dispatched didEncounterErrors. This prevents variable-coercion
 							// failures, which execute no resolver, from being counted as
@@ -143,7 +152,8 @@ const materializeCompleteResponse = (
 	response: ApolloHttpGraphQLResponse,
 	observation: LiveMatchExecutionObservation | null
 ): CompleteApolloResponse | null => {
-	if (response.body.kind !== "complete" || observation === null) return null;
+	if (response.body.kind !== "complete" || observation === null || (response.status ?? 200) >= 400)
+		return null;
 	return {
 		status: response.status ?? 200,
 		headers: [...response.headers.entries()],
