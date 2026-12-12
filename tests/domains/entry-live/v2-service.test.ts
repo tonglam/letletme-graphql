@@ -217,6 +217,142 @@ const buildV2Redis = (
 	return redis;
 };
 
+const checkpointFixture = (final = false) => {
+	const source = "2026-10-11T10:00:00.123800Z";
+	const redis = buildV2Redis({ state: final ? "FINALIZED" : "LIVE_ACTIVE" });
+	const key = "llm:data:v2:fpl:entry-live:2627:1:6953:active";
+	const active = JSON.parse(redis.values.get(key)!) as {
+		publicationId: string;
+		item: { key: string };
+	};
+	const entry = JSON.parse(redis.values.get(active.item.key)!) as {
+		picksBase: { picks: Array<{ element: number; multiplier: number }> };
+	};
+	redis.values.delete(key);
+	const picks = entry.picksBase.picks;
+	const facts = { picks, chip: null, transferCount: 2, transferCost: 4 };
+	const base = { ...facts, reportedEventPoints: 16 };
+	const revision = hash({ ...base, assistantManagerPoints: null });
+	const score = { eventPoints: 16, totalPoints: 112 };
+	const multipliers = picks.map(({ element, multiplier }) => ({ element, multiplier }));
+	const finalResult = final
+		? {
+				revision: hash({ dataCheckedAt: source, score, picks, automaticSubs: [] }),
+				picks,
+				score,
+				automaticSubs: [],
+			}
+		: null;
+	const officialAdjustment = final
+		? {
+				revision: hash({ dataCheckedAt: source, multipliers, automaticSubs: [] }),
+				multipliers,
+				automaticSubs: [],
+			}
+		: null;
+	const input = {
+		...entry,
+		picksBase: { ...base, revision, contentUpdatedAt: source },
+		finalResult,
+		officialAdjustment,
+	};
+	const row = {
+		entry_id: 6953,
+		publication_id: active.publicationId,
+		generation: "2",
+		state: "COMPLETE",
+		row_count: 15,
+		content_sha256: hash(facts),
+		picks_base_revision: revision,
+		input_payload: input,
+		source_checked_at: source,
+		content_updated_at: source,
+		checkpointed_at: source,
+		picks_match: true,
+		chip: null,
+		transfers: 2,
+		transfers_cost: 4,
+		final_picks: final ? picks : null,
+		final_event_points: final ? 16 : null,
+		final_total_points: final ? 112 : null,
+		final_automatic_substitutions: final ? [] : null,
+		final_source_checked_at: final ? source : null,
+		data_checked_at: final ? source : null,
+	};
+	const context = buildSnapshotContext(redis, {
+		databaseQuery: async (sql) => ({
+			rows: String(sql).includes("competition.entry_event_pick_heads") ? [row] : [],
+		}),
+	});
+	return { row, context };
+};
+
+describe("Data V2 entry checkpoint identities", () => {
+	beforeEach(() => clearLivePointsV2Lkg());
+	it("accepts the distinct Data row and base hashes in single and batch reads", async () => {
+		const { row, context } = checkpointFixture();
+		expect(row.content_sha256).not.toBe(row.picks_base_revision);
+		const single = await calcLivePointsByEntryV2(context, 1, 6953);
+		expect(single.availability).toBe("READY");
+		expect(single.snapshot.revisions.picksBase).toBe(row.picks_base_revision);
+		expect(single.pickList).toHaveLength(15);
+		clearLivePointsV2Lkg();
+		const batch = await calcLivePointsForEntriesV2(checkpointFixture().context, 1, [6953]);
+		expect(batch.results.get(6953)?.availability).toBe("READY");
+		expect(batch.results.get(6953)?.snapshot.revisions.picksBase).toBe(row.picks_base_revision);
+	});
+	it("retains the published FINAL revisions only with matching final evidence", async () => {
+		const { row, context } = checkpointFixture(true);
+		const result = await calcLivePointsByEntryV2(context, 1, 6953);
+		expect(result.availability).toBe("READY");
+		expect(result.score.eventPoints).toBe(16);
+		expect(result.snapshot.revisions.finalResult).toBe(row.input_payload.finalResult!.revision);
+		expect(result.snapshot.revisions.officialAdjustment).toBe(
+			row.input_payload.officialAdjustment!.revision
+		);
+		clearLivePointsV2Lkg();
+		const mismatch = checkpointFixture(true);
+		mismatch.row.final_event_points = 17;
+		expect((await calcLivePointsByEntryV2(mismatch.context, 1, 6953)).availability).not.toBe(
+			"READY"
+		);
+	});
+	it("rejects incomplete, mixed or stale durable inputs", async () => {
+		const { row } = checkpointFixture();
+		const payload = row.input_payload;
+		for (const mutation of [
+			{ input_payload: null },
+			{ input_payload: { ...payload, entryId: 6954 } },
+			{
+				input_payload: { ...payload, picksBase: { ...payload.picksBase, reportedEventPoints: 68 } },
+			},
+			{ content_sha256: row.picks_base_revision },
+			{ picks_base_revision: row.content_sha256 },
+			{ picks_match: false },
+			{ row_count: 14 },
+			{ transfers: 1 },
+			{ transfers_cost: null },
+			{
+				input_payload: {
+					...payload,
+					picksBase: {
+						...payload.picksBase,
+						picks: payload.picksBase.picks.map((p, i) => (i === 1 ? { ...p, multiplier: 2 } : p)),
+					},
+				},
+			},
+			{ generation: 0 },
+		]) {
+			clearLivePointsV2Lkg();
+			const sample = checkpointFixture();
+			Object.assign(sample.row, mutation);
+			const result = await calcLivePointsByEntryV2(sample.context, 1, 6953);
+			expect(result.availability).not.toBe("READY");
+			expect(result.pickList).toHaveLength(0);
+		}
+	});
+});
+
 describe("Live Points V2 projection", () => {
 	it("keeps a pending first bench player ahead of a later played substitute", () => {
 		const playerTypes = [1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 1, 3, 2, 2] as const;
