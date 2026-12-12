@@ -63,7 +63,7 @@
 		"@graphql-tools/schema": "10.1.5",
 		"body-parser": "2.4.0",
 		"qs": "6.16.1",
-		"minimatch": "11.0.1"
+		"minimatch": "11.0.10"
 	},
 	"patchedDependencies": {
 		"postgres@3.4.9": "patches/postgres@3.4.9.patch"
