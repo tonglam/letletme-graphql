@@ -1314,7 +1314,7 @@ export const ENTRY_CHECKPOINT_SQL = `
 		final_result.event_picks AS final_picks,
 		final_result.automatic_substitutions AS final_automatic_substitutions,
 		final_result.rich_synced_at AS final_source_checked_at,
-		final_result.data_checked_at AS data_checked_at
+		to_char(final_result.data_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS data_checked_at
 	FROM head JOIN picks ON picks.entry_id = head.entry_id AND picks.newest_pick <= head.source_checked_at
 		LEFT JOIN final_result ON final_result.entry_id = head.entry_id
 	WHERE final_result.entry_id IS NULL OR head.source_checked_at >= final_result.data_checked_at
@@ -1809,6 +1809,32 @@ const parseDatabaseEntryRow = (
 				adjustment.multipliers.some(
 					(item) =>
 						finalPicks.find((p) => p.element === item.element)?.multiplier !== item.multiplier
+				)
+			)
+				return null;
+			// Data publishes with PostgreSQL microseconds and its durable rebuild
+			// uses Date.toISOString(). A score correction keeps the original
+			// adjustment, so each hash must independently bind to this boundary.
+			const stamps = [boundary, new Date(boundary).toISOString()];
+			if (
+				!stamps.some(
+					(dataCheckedAt) =>
+						final.revision ===
+						hash({
+							dataCheckedAt,
+							score: final.score,
+							picks: finalPicks,
+							automaticSubs: final.automaticSubs,
+						})
+				) ||
+				!stamps.some(
+					(dataCheckedAt) =>
+						adjustment.revision ===
+						hash({
+							dataCheckedAt,
+							multipliers: adjustment.multipliers,
+							automaticSubs: adjustment.automaticSubs,
+						})
 				)
 			)
 				return null;

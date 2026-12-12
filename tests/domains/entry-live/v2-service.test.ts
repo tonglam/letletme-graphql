@@ -317,6 +317,44 @@ describe("Data V2 entry checkpoint identities", () => {
 			"READY"
 		);
 	});
+	it.each(["finalResult", "officialAdjustment"] as const)(
+		"rejects a retained %s revision that does not authenticate its evidence",
+		async (field) => {
+			const { row, context } = checkpointFixture(true);
+			row.input_payload[field]!.revision = "f".repeat(64);
+			const result = await calcLivePointsByEntryV2(context, 1, 6953);
+			expect(result.availability).not.toBe("READY");
+			expect(result.pickList).toHaveLength(0);
+		}
+	);
+	it("rejects FINAL when the durable data_checked_at moves within the millisecond", async () => {
+		const { row, context } = checkpointFixture(true);
+		row.data_checked_at = "2026-10-11T10:00:00.123799Z";
+		expect((await calcLivePointsByEntryV2(context, 1, 6953)).availability).not.toBe("READY");
+	});
+	it("checks the producer's millisecond rebuild and frozen adjustment independently", async () => {
+		const { row, context } = checkpointFixture(true);
+		const dataCheckedAt = new Date(row.data_checked_at!).toISOString();
+		const final = row.input_payload.finalResult!;
+		const adjustment = row.input_payload.officialAdjustment!;
+		adjustment.revision = hash({
+			dataCheckedAt,
+			multipliers: adjustment.multipliers,
+			automaticSubs: adjustment.automaticSubs,
+		});
+		expect((await calcLivePointsByEntryV2(context, 1, 6953)).availability).toBe("READY");
+		clearLivePointsV2Lkg();
+		final.revision = hash({
+			dataCheckedAt,
+			score: final.score,
+			picks: final.picks,
+			automaticSubs: final.automaticSubs,
+		});
+		const result = await calcLivePointsByEntryV2(context, 1, 6953);
+		expect(result.availability).toBe("READY");
+		expect(result.snapshot.revisions.finalResult).toBe(final.revision);
+		expect(result.snapshot.revisions.officialAdjustment).toBe(adjustment.revision);
+	});
 	it("rejects incomplete, mixed or stale durable inputs", async () => {
 		const { row } = checkpointFixture();
 		const payload = row.input_payload;
