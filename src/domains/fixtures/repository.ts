@@ -93,9 +93,16 @@ interface FixturesRepository {
 export const fixturesRepository: FixturesRepository = {
 	async listFixtures(context, filter, limit, offset) {
 		const snapshot = await getCoreFixtureSnapshot(context);
+		// A PostgreSQL fixture fallback has already loaded the full Core snapshot.
+		const { currentEventId } = await getCoreEventSnapshot(context);
 		const safeOffset = Math.max(Number.isFinite(offset) ? offset : 0, 0);
 		return snapshot.fixtures
-			.map(mapFixture)
+			.map((fixture) =>
+				mapCoreScheduleFixture(
+					fixture,
+					currentEventId !== null && fixture.eventId === currentEventId
+				)
+			)
 			.filter((fixture) => matchesFilter(fixture, normalizeFilter(filter)))
 			.sort(kickoffOrder)
 			.slice(safeOffset, safeOffset + clampLimit(limit));
