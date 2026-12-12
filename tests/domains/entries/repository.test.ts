@@ -321,6 +321,34 @@ describe("entriesRepository.getEntryHistoryInfo", () => {
 });
 
 describe("entriesRepository.getEntriesByIds", () => {
+	it("reports the batch size without exposing identifiers, keys or dependency details", async () => {
+		const fields: unknown[] = [];
+		const log = (value: unknown) => fields.push(value);
+		const context = {
+			currentSeason: { seasonId: 2026, seasonCode: "2627" },
+			dataRevision: "core-17",
+			requestId: "batch-request",
+			logger: { warn: log, error: log },
+			redis: {
+				mget: async () => {
+					throw new Error("sensitive-cache-key");
+				},
+			},
+			data: {
+				read: () => ({
+					select: () => ({ in: async () => ({ error: new Error("private detail") }) }),
+				}),
+			},
+		} as never;
+		await expect(entriesRepository.getEntriesByIds(context, [918273, 918274])).rejects.toThrow(
+			"Failed to batch fetch entries"
+		);
+		expect(fields).toEqual([
+			{ requestId: "batch-request", entryCount: 2 },
+			{ requestId: "batch-request", entryCount: 2 },
+		]);
+	});
+
 	it("uses one revisioned cache namespace and one PostgreSQL batch for misses", async () => {
 		const readKeys: string[] = [];
 		const writtenKeys: string[] = [];

@@ -228,8 +228,8 @@ export const parseEntrySearchRow = (value: unknown): Entry | null => {
 const evictMalformedCache = async (context: GraphQLContext, key: string): Promise<void> => {
 	try {
 		await context.redis.del(key);
-	} catch (error) {
-		context.logger.warn({ err: error, key }, "Failed to evict malformed entry cache");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "Failed to evict malformed entry cache");
 	}
 };
 
@@ -241,16 +241,16 @@ const readJsonCache = async <T>(
 	let raw: string | null;
 	try {
 		raw = await context.redis.get(key);
-	} catch (error) {
-		context.logger.warn({ err: error, key }, "Failed to read entry cache");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "Failed to read entry cache");
 		return undefined;
 	}
 	if (raw === null) return undefined;
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (validate(parsed)) return parsed;
-	} catch (error) {
-		context.logger.warn({ err: error, key }, "Malformed entry cache");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "Malformed entry cache");
 	}
 	await evictMalformedCache(context, key);
 	return undefined;
@@ -366,7 +366,10 @@ export const entriesRepository: EntriesRepository = {
 			.limit(1);
 
 		if (error) {
-			context.logger.error({ err: error, id }, "Failed to fetch persisted entry snapshot");
+			context.logger.error(
+				{ requestId: context.requestId },
+				"Failed to fetch persisted entry snapshot"
+			);
 			throw new Error("Failed to fetch persisted entry snapshot");
 		}
 
@@ -387,7 +390,7 @@ export const entriesRepository: EntriesRepository = {
 			.limit(1);
 
 		if (error) {
-			context.logger.error({ err: error, entryId }, "Failed to fetch entry name usage");
+			context.logger.error({ requestId: context.requestId }, "Failed to fetch entry name usage");
 			throw new Error("Failed to fetch entry name usage");
 		}
 
@@ -427,14 +430,17 @@ export const entriesRepository: EntriesRepository = {
 						entries.set(parsed.id, parsed);
 						continue;
 					}
-				} catch (error) {
-					context.logger.warn({ err: error, key: cacheKeys[index] }, "Malformed entry cache");
+				} catch {
+					context.logger.warn({ requestId: context.requestId }, "Malformed entry cache");
 				}
 				await evictMalformedCache(context, cacheKeys[index]);
 				missingIds.push(uniqueIds[index]);
 			}
-		} catch (error) {
-			context.logger.warn({ err: error, ids: uniqueIds }, "Failed to batch read entry caches");
+		} catch {
+			context.logger.warn(
+				{ requestId: context.requestId, entryCount: uniqueIds.length },
+				"Failed to batch read entry caches"
+			);
 			missingIds.push(...uniqueIds);
 		}
 
@@ -446,7 +452,10 @@ export const entriesRepository: EntriesRepository = {
 			.in("id", missingIds);
 
 		if (error) {
-			context.logger.error({ err: error, ids: missingIds }, "Failed to batch fetch entries");
+			context.logger.error(
+				{ requestId: context.requestId, entryCount: missingIds.length },
+				"Failed to batch fetch entries"
+			);
 			throw new Error("Failed to batch fetch entries");
 		}
 
@@ -468,8 +477,11 @@ export const entriesRepository: EntriesRepository = {
 				);
 			}
 			await pipeline.exec();
-		} catch (error) {
-			context.logger.warn({ err: error, ids: missingIds }, "Failed to cache entries");
+		} catch {
+			context.logger.warn(
+				{ requestId: context.requestId, entryCount: missingIds.length },
+				"Failed to cache entries"
+			);
 		}
 		return entries;
 	},
@@ -509,8 +521,8 @@ export const entriesRepository: EntriesRepository = {
 		let cached: string | null = null;
 		try {
 			cached = await context.redis.get(cacheKey);
-		} catch (error) {
-			context.logger.warn({ err: error, cacheKey }, "Failed to read entry history cache");
+		} catch {
+			context.logger.warn({ requestId: context.requestId }, "Failed to read entry history cache");
 		}
 		if (cached !== null) {
 			if (cached === NULL_SENTINEL) return [];
@@ -519,8 +531,8 @@ export const entriesRepository: EntriesRepository = {
 				if (Array.isArray(parsed) && parsed.every(isEntryEventResult)) {
 					return parsed;
 				}
-			} catch (error) {
-				context.logger.warn({ err: error, cacheKey }, "Malformed entry history cache");
+			} catch {
+				context.logger.warn({ requestId: context.requestId }, "Malformed entry history cache");
 			}
 			await evictMalformedCache(context, cacheKey);
 		}
@@ -534,7 +546,7 @@ export const entriesRepository: EntriesRepository = {
 			.order("event_id", { ascending: true });
 
 		if (error) {
-			context.logger.error({ err: error, entryId }, "Failed to fetch entry history");
+			context.logger.error({ requestId: context.requestId }, "Failed to fetch entry history");
 			throw new Error("Failed to fetch entry history");
 		}
 
@@ -571,7 +583,7 @@ export const entriesRepository: EntriesRepository = {
 			.limit(1);
 		if (checkpointResult.error) {
 			context.logger.error(
-				{ err: checkpointResult.error, entryId },
+				{ requestId: context.requestId },
 				"Failed to fetch entry history-info checkpoint"
 			);
 			throw new Error("Failed to fetch entry history-info checkpoint");
@@ -601,8 +613,11 @@ export const entriesRepository: EntriesRepository = {
 		let cached: string | null = null;
 		try {
 			cached = await context.redis.get(cacheKey);
-		} catch (error) {
-			context.logger.warn({ err: error, cacheKey }, "Failed to read entry history-info cache");
+		} catch {
+			context.logger.warn(
+				{ requestId: context.requestId },
+				"Failed to read entry history-info cache"
+			);
 		}
 		if (cached !== null) {
 			if (cached === NULL_SENTINEL) return [];
@@ -611,8 +626,8 @@ export const entriesRepository: EntriesRepository = {
 				if (Array.isArray(parsed) && parsed.every(isEntryHistoryInfo)) {
 					return parsed;
 				}
-			} catch (error) {
-				context.logger.warn({ err: error, cacheKey }, "Malformed entry history-info cache");
+			} catch {
+				context.logger.warn({ requestId: context.requestId }, "Malformed entry history-info cache");
 			}
 			await evictMalformedCache(context, cacheKey);
 		}
@@ -624,7 +639,7 @@ export const entriesRepository: EntriesRepository = {
 			.order("id", { ascending: true });
 
 		if (error) {
-			context.logger.error({ err: error, entryId }, "Failed to fetch entry history info");
+			context.logger.error({ requestId: context.requestId }, "Failed to fetch entry history info");
 			throw new Error("Failed to fetch entry history info");
 		}
 
@@ -676,7 +691,10 @@ export const entriesRepository: EntriesRepository = {
 			.limit(1);
 
 		if (error) {
-			context.logger.error({ err: error, entryId, eventId }, "Failed to fetch entry event result");
+			context.logger.error(
+				{ requestId: context.requestId, eventId },
+				"Failed to fetch entry event result"
+			);
 			throw new Error("Failed to fetch entry event result");
 		}
 
@@ -731,9 +749,9 @@ export const entriesRepository: EntriesRepository = {
 							results.set(uniqueIds[index], parsed);
 							continue;
 						}
-					} catch (error) {
+					} catch {
 						context.logger.warn(
-							{ err: error, key: cacheKeys[index] },
+							{ requestId: context.requestId },
 							"Malformed batched entry event result cache"
 						);
 					}
@@ -741,8 +759,11 @@ export const entriesRepository: EntriesRepository = {
 				}
 				missIds.push(uniqueIds[index]);
 			}
-		} catch (error) {
-			context.logger.warn({ err: error, eventId }, "Failed to batch read entry event caches");
+		} catch {
+			context.logger.warn(
+				{ requestId: context.requestId, eventId },
+				"Failed to batch read entry event caches"
+			);
 			missIds.push(...uniqueIds);
 		}
 
@@ -758,7 +779,7 @@ export const entriesRepository: EntriesRepository = {
 
 		if (error) {
 			context.logger.error(
-				{ err: error, entryIds: uniqueIds, eventId },
+				{ requestId: context.requestId, entryCount: uniqueIds.length, eventId },
 				"Failed to fetch entry event baselines"
 			);
 			throw new Error("Failed to fetch entry event baselines");
@@ -781,9 +802,9 @@ export const entriesRepository: EntriesRepository = {
 		}
 		try {
 			await pipeline.exec();
-		} catch (error) {
+		} catch {
 			context.logger.warn(
-				{ err: error, entryIds: missIds, eventId },
+				{ requestId: context.requestId, entryCount: missIds.length, eventId },
 				"Failed to cache entry event baselines"
 			);
 		}

@@ -120,17 +120,17 @@ export function enqueueEntryPicksSync(
 		.then((result) => {
 			if (!result.ok) {
 				observability.logger?.warn(
-					{ entryId, eventId, reason: result.reason, requestId: observability.requestId },
+					{ eventId, reason: result.reason, requestId: observability.requestId },
 					"Entry picks persistence enqueue failed"
 				);
 			}
 		})
-		.catch((error: unknown) => {
+		.catch(() => {
 			// requestEntryPicksSync normally converts dependency failures into a
 			// result. Retain a final rejection guard so the background flight can
 			// never become an unhandled rejection or a silent persistence loss.
 			observability.logger?.warn(
-				{ err: error, entryId, eventId, requestId: observability.requestId },
+				{ eventId, requestId: observability.requestId },
 				"Entry picks persistence enqueue crashed"
 			);
 		})
