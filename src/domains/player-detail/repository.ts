@@ -44,7 +44,63 @@ export const PLAYER_DETAIL_HISTORICAL_TEAMS_SQL = `
 	ORDER BY event_id, fixture_id DESC
 `;
 
+// Each lateral read has its own limit. A long history for one player must
+// neither displace a sibling nor hide a duplicate at the oldest gameweek.
+const LATEST_MARKETS_SQL = `
+	SELECT ids.element_id, market.*
+	FROM unnest($2::integer[]) AS ids(element_id)
+	CROSS JOIN LATERAL (
+		SELECT snapshot_date::text AS snapshot_date, captured_at, selected_by_percent,
+			transfers_in, transfers_out, transfers_in_event, transfers_out_event,
+			status, news, news_added, chance_of_playing_this_round, chance_of_playing_next_round
+		FROM fpl.player_market_snapshots m
+		WHERE m.season_id = $1 AND m.element_id = ids.element_id
+		ORDER BY m.snapshot_date DESC, m.captured_at DESC
+		LIMIT 1
+	) market
+`;
+
+const TEAMS_AS_OF_SQL = `
+	SELECT codes.player_code, team.team_id
+	FROM unnest($2::integer[]) AS codes(player_code)
+	CROSS JOIN LATERAL (
+		SELECT stats.team_id
+		FROM fpl.player_fixture_stats stats
+		JOIN fpl.seasons season ON season.season_id = stats.season_id
+		WHERE stats.season_id = $1 AND stats.player_code = codes.player_code
+			AND stats.event_id <= $3 AND season.season_code = $4
+		ORDER BY stats.event_id DESC, stats.fixture_id DESC
+		LIMIT 1
+	) team
+`;
+
+const RECENT_GAMEWEEKS_SQL = `
+	SELECT ids.element_id, recent.*
+	FROM unnest($2::integer[]) AS ids(element_id)
+	CROSS JOIN LATERAL (
+		SELECT event_id, publication_id, publication_generation, publication_event_live_sha256,
+			total_points, minutes, starts, goals_scored, assists, clean_sheets, saves, bonus, bps
+		FROM fpl.player_gameweek_stats stats
+		WHERE stats.season_id = $1 AND stats.element_id = ids.element_id
+			AND stats.event_id = ANY($3::integer[])
+		ORDER BY stats.event_id DESC
+		LIMIT $4
+	) recent
+	ORDER BY ids.element_id, recent.event_id DESC
+`;
+
 export const PLAYER_DETAIL_DATA_SQL_CONTRACT: readonly DataSqlContractProbe[] = [
+	{ name: "player-detail.latest-markets", sql: LATEST_MARKETS_SQL, values: [1, [1, 2]] },
+	{
+		name: "player-detail.teams-as-of",
+		sql: TEAMS_AS_OF_SQL,
+		values: [1, [10001, 10002], 3, "2627"],
+	},
+	{
+		name: "player-detail.recent-gameweeks",
+		sql: RECENT_GAMEWEEKS_SQL,
+		values: [1, [1, 2], [3, 2, 1], RECENT_GAMEWEEK_LIMIT + 1],
+	},
 	{
 		name: "player-detail.historical-teams",
 		sql: PLAYER_DETAIL_HISTORICAL_TEAMS_SQL,
@@ -196,6 +252,15 @@ type RecentGameweekRow = {
 	saves: number | null;
 	bonus: number | null;
 	bps: number | null;
+};
+
+// Created only for misses sharing one request, event and stats authority.
+type DetailBatch = {
+	ids: number[];
+	codes: number[];
+	markets?: Promise<(MarketSnapshotRow & { element_id: number })[]>;
+	teams?: Promise<{ player_code: number; team_id: number }[]>;
+	recent?: Promise<(RecentGameweekRow & { element_id: number })[]>;
 };
 
 type RecentGameweekCheckpointRow = {
@@ -738,23 +803,32 @@ async function readPlayerDetailCaches(context: GraphQLContext, keys: string[]): 
 
 async function loadLatestMarketSnapshot(
 	context: GraphQLContext,
-	playerId: number
+	playerId: number,
+	batch?: DetailBatch
 ): Promise<SectionResult<LatestMarketSnapshot | null>> {
 	try {
-		const { data, error } = await context.data
-			.read("fpl.player_market_snapshots")
-			.select(
-				"snapshot_date, captured_at, selected_by_percent, transfers_in, transfers_out, transfers_in_event, transfers_out_event, status, news, news_added, chance_of_playing_this_round, chance_of_playing_next_round"
-			)
-			.eq("element_id", playerId)
-			.order("snapshot_date", { ascending: false })
-			.order("captured_at", { ascending: false })
-			.limit(1);
-		if (error) {
-			context.logger.warn({ err: error, playerId }, "Failed to load latest player market snapshot");
-			return section(null, "UNAVAILABLE", "market_read_failed");
+		let row: MarketSnapshotRow | undefined;
+		if (batch) {
+			batch.markets ??= context.database
+				.query<MarketSnapshotRow & { element_id: number }>(LATEST_MARKETS_SQL, [
+					context.currentSeason.seasonId,
+					batch.ids,
+				])
+				.then((r) => r.rows);
+			row = (await batch.markets).find((m) => m.element_id === playerId);
+		} else {
+			const { data, error } = await context.data
+				.read("fpl.player_market_snapshots")
+				.select(
+					"snapshot_date, captured_at, selected_by_percent, transfers_in, transfers_out, transfers_in_event, transfers_out_event, status, news, news_added, chance_of_playing_this_round, chance_of_playing_next_round"
+				)
+				.eq("element_id", playerId)
+				.order("snapshot_date", { ascending: false })
+				.order("captured_at", { ascending: false })
+				.limit(1);
+			if (error) throw error;
+			row = data?.[0] as MarketSnapshotRow | undefined;
 		}
-		const row = data?.[0] as MarketSnapshotRow | undefined;
 		// An FPL player should have a market row in an authoritative market
 		// publication. Treating a missing row as EMPTY would allow core fallback
 		// values to enter the shared cache as if the section were complete.
@@ -812,28 +886,38 @@ async function loadHistoricalTeamId(
 	season: string,
 	playerCode: number,
 	eventId: number | null,
-	fallbackTeamId: number
+	fallbackTeamId: number,
+	batch?: DetailBatch
 ): Promise<SectionResult<number>> {
 	if (eventId === null)
 		return section(fallbackTeamId, "NOT_APPLICABLE", "historical_event_missing");
 	try {
-		const { data, error } = await context.data
-			.read("fpl.player_fixture_stats")
-			.select("team_id")
-			.eq("season", season)
-			.eq("player_code", playerCode)
-			.lte("event_id", eventId)
-			.order("event_id", { ascending: false })
-			.order("fixture_id", { ascending: false })
-			.limit(1);
-		if (error) {
-			context.logger.warn(
-				{ err: error, playerCode, eventId },
-				"Failed to load historical player team"
+		let teamId: number | null;
+		if (batch) {
+			batch.teams ??= context.database
+				.query<{ player_code: number; team_id: number }>(TEAMS_AS_OF_SQL, [
+					context.currentSeason.seasonId,
+					batch.codes,
+					eventId,
+					season,
+				])
+				.then((r) => r.rows);
+			teamId = asNullableNumber(
+				(await batch.teams).find((row) => row.player_code === playerCode)?.team_id
 			);
-			return section(fallbackTeamId, "FALLBACK", "historical_team_read_failed");
+		} else {
+			const { data, error } = await context.data
+				.read("fpl.player_fixture_stats")
+				.select("team_id")
+				.eq("season", season)
+				.eq("player_code", playerCode)
+				.lte("event_id", eventId)
+				.order("event_id", { ascending: false })
+				.order("fixture_id", { ascending: false })
+				.limit(1);
+			if (error) throw error;
+			teamId = asNullableNumber((data?.[0] as { team_id?: unknown } | undefined)?.team_id);
 		}
-		const teamId = asNullableNumber((data?.[0] as { team_id?: unknown } | undefined)?.team_id);
 		return teamId !== null && teamId > 0
 			? section(teamId, "READY")
 			: section(fallbackTeamId, "FALLBACK", "historical_team_missing");
@@ -1000,7 +1084,8 @@ async function loadRecentGameweeks(
 	resolvedEvent: ResolvedEventState | null,
 	fallbackTeamId: number,
 	knownFixtures: PlayerFixture[],
-	knownFixturesAvailability: PlayerDataSectionAvailability
+	knownFixturesAvailability: PlayerDataSectionAvailability,
+	batch?: DetailBatch
 ): Promise<SectionResult<PlayerRecentGameweek[]>> {
 	if (statsContext.scope === "UNAVAILABLE") {
 		return statsContext.status === "PRESEASON"
@@ -1064,22 +1149,32 @@ async function loadRecentGameweeks(
 		}
 		const eventIds = authority.headers.map((header) => header.event_id);
 		const headerByEvent = new Map(authority.headers.map((header) => [header.event_id, header]));
-		const { data, error } = await context.data
-			.read("fpl.player_gameweek_stats")
-			.select(
-				"event_id, publication_id, publication_generation, publication_event_live_sha256, total_points, minutes, starts, goals_scored, assists, clean_sheets, saves, bonus, bps"
-			)
-			.eq("element_id", playerId)
-			.in("event_id", eventIds)
-			.order("event_id", { ascending: false })
-			// Read one extra row so a duplicate at the oldest selected event cannot
-			// be hidden by the five-row limit before exact-set validation.
-			.limit(RECENT_GAMEWEEK_LIMIT + 1);
-		if (error) {
-			context.logger.warn({ err: error, playerId }, "Failed to load recent player gameweeks");
-			return section([], "UNAVAILABLE", "recent_gameweeks_read_failed");
+		let rows: RecentGameweekRow[];
+		if (batch) {
+			batch.recent ??= context.database
+				.query<RecentGameweekRow & { element_id: number }>(RECENT_GAMEWEEKS_SQL, [
+					context.currentSeason.seasonId,
+					batch.ids,
+					eventIds,
+					RECENT_GAMEWEEK_LIMIT + 1,
+				])
+				.then((r) => r.rows);
+			rows = (await batch.recent).filter((row) => row.element_id === playerId);
+		} else {
+			const { data, error } = await context.data
+				.read("fpl.player_gameweek_stats")
+				.select(
+					"event_id, publication_id, publication_generation, publication_event_live_sha256, total_points, minutes, starts, goals_scored, assists, clean_sheets, saves, bonus, bps"
+				)
+				.eq("element_id", playerId)
+				.in("event_id", eventIds)
+				.order("event_id", { ascending: false })
+				// Read one extra row so a duplicate at the oldest selected event cannot
+				// be hidden by the five-row limit before exact-set validation.
+				.limit(RECENT_GAMEWEEK_LIMIT + 1);
+			if (error) throw error;
+			rows = (data ?? []) as RecentGameweekRow[];
 		}
-		const rows = (data ?? []) as RecentGameweekRow[];
 		if (
 			!recentGameweekRowsCoverAuthority(rows, authority.headers, playerId) ||
 			!rows.some((row) => parsedInteger(row.event_id) === statsContext.asOfEventId)
@@ -1343,6 +1438,153 @@ export interface PlayerDetailRepository {
 	): Promise<Map<number, PlayerDetail | null>>;
 }
 
+async function loadPlayerDetails(
+	context: GraphQLContext,
+	ids: number[],
+	eventId: number
+): Promise<Map<number, PlayerDetail | null>> {
+	const details = new Map<number, PlayerDetail | null>(ids.map((id) => [id, null]));
+	if (!Number.isSafeInteger(eventId) || eventId <= 0) return details;
+	// Preserve the input order even when a cached player finishes before a miss.
+	const pending = await Promise.all(
+		ids.map(async (playerId) => {
+			const cacheKey = gqlCacheKey(context, playerDetailCacheKey(playerId, eventId));
+			const cached = await readPlayerDetailCache(context, cacheKey);
+			if (cached !== undefined) {
+				if (cached === null) return null;
+				const currentStatsContext = await resolvePlayerStatsContext(context, eventId);
+				if (
+					hasSameStatsAuthority(cached.statsContext, currentStatsContext) &&
+					(await hasSameRecentGameweekAuthority(
+						context,
+						cached.dataAvailability,
+						currentStatsContext
+					))
+				) {
+					recordDataAvailability(cached);
+					details.set(playerId, cached);
+					return null;
+				}
+				context.logger.warn(
+					{ playerId, eventId, requestId: context.requestId },
+					"Expired player-detail stats authority"
+				);
+				try {
+					await context.redis.del(cacheKey);
+				} catch (error) {
+					context.logger.warn({ err: error, key: cacheKey }, "Failed to evict player-detail cache");
+				}
+				requestPlayerDetailCacheMemo(context).set(cacheKey, undefined);
+			}
+
+			return { playerId, cacheKey };
+		})
+	);
+	const misses = pending.filter((item) => item !== null);
+	if (!misses.length) return details;
+	const [players, statsContext, currentEvent] = await Promise.all([
+		Promise.all(misses.map(({ playerId }) => playersRepository.getPlayerById(context, playerId))),
+		resolvePlayerStatsContext(context, eventId),
+		getCurrentEvent(context),
+	]);
+	const missing = [];
+	for (const [index, { playerId, cacheKey }] of misses.entries()) {
+		const player = players[index];
+		if (player) {
+			missing.push({ player, playerId, cacheKey });
+			continue;
+		}
+		await writeQueryCache(context, cacheKey, NULL_SENTINEL, QUERY_CACHE_TTL_SECONDS.METADATA);
+		requestPlayerDetailCacheMemo(context).set(cacheKey, null);
+	}
+	if (!missing.length) return details;
+	const batch: DetailBatch | undefined =
+		missing.length > 1
+			? {
+					ids: missing.map(({ playerId }) => playerId),
+					codes: [...new Set(missing.map(({ player }) => player.code))],
+				}
+			: undefined;
+	const historicalEventId =
+		statsContext.asOfEventId !== null &&
+		(currentEvent === null || statsContext.asOfEventId < currentEvent.id)
+			? statsContext.asOfEventId
+			: null;
+	const resolvedEvent = await loadResolvedEventState(context, statsContext.asOfEventId);
+	await Promise.all(
+		missing.map(async ({ player, playerId, cacheKey }) => {
+			const [marketResult, historicalTeam, seasonStatsLoad] = await Promise.all([
+				loadLatestMarketSnapshot(context, playerId, batch),
+				loadHistoricalTeamId(
+					context,
+					statsContext.season,
+					player.code,
+					historicalEventId,
+					player.teamId,
+					batch
+				),
+				getPlayerSeasonStatsLoadForContext(context, [playerId], statsContext),
+				// Start the request-shared checkpoint read while independent sections load.
+				readRecentGameweekAuthority(context, statsContext),
+			]);
+			const fixtureDesk = await loadTeamFixtureDesk(context, historicalTeam.value, eventId);
+			const seasonStats = seasonStatsLoad.stats.get(playerId) ?? null;
+			const recentGameweeks = await loadRecentGameweeks(
+				context,
+				playerId,
+				player.code,
+				statsContext,
+				currentEvent,
+				resolvedEvent,
+				historicalTeam.value,
+				fixtureDesk.value.fixtures,
+				fixtureDesk.availability,
+				batch
+			);
+			const seasonStatsAvailability = playerSeasonStatsAvailability(
+				statsContext,
+				seasonStats,
+				seasonStatsLoad.sourceAvailable
+			);
+			const detail = assemblePlayerDetail({
+				playerId,
+				player,
+				statsContext,
+				seasonStats,
+				seasonStatsAvailability,
+				market: marketResult.value,
+				marketAvailability: marketResult.availability,
+				historicalTeamAvailability: historicalTeam.availability,
+				marketMatchesStatsEvent:
+					statsContext.asOfEventId === null || currentEvent?.id === statsContext.asOfEventId,
+				teamShortName: fixtureDesk.value.teamShortName,
+				fixtures: fixtureDesk.value.fixtures,
+				fixturesAvailability: fixtureDesk.availability,
+				recentGameweeks: recentGameweeks.value,
+				recentGameweeksAvailability: recentGameweeks.availability,
+			});
+			if (detail.dataAvailability.isFullyAuthoritative) {
+				await writeQueryCache(
+					context,
+					cacheKey,
+					JSON.stringify(detail),
+					QUERY_CACHE_TTL_SECONDS.REPORTING
+				);
+			} else {
+				context.logger.warn(
+					{ playerId, eventId, requestId: context.requestId },
+					"Skipping shared player-detail cache for non-authoritative sections"
+				);
+			}
+			requestPlayerDetailCacheMemo(context).set(cacheKey, detail);
+			recordDataAvailability(detail);
+
+			details.set(playerId, detail);
+		})
+	);
+	return details;
+}
+
 export const playerDetailRepository: PlayerDetailRepository = {
 	async getPlayerDetails(context, playerIds, eventId) {
 		const uniqueIds = Array.from(
@@ -1352,123 +1594,10 @@ export const playerDetailRepository: PlayerDetailRepository = {
 			context,
 			uniqueIds.map((playerId) => gqlCacheKey(context, playerDetailCacheKey(playerId, eventId)))
 		);
-		const details = await Promise.all(
-			uniqueIds.map((playerId) => this.getPlayerDetail(context, playerId, eventId))
-		);
-		return new Map(uniqueIds.map((playerId, index) => [playerId, details[index] ?? null]));
+		return loadPlayerDetails(context, uniqueIds, eventId);
 	},
-	async getPlayerDetail(
-		context: GraphQLContext,
-		playerId: number,
-		eventId: number
-	): Promise<PlayerDetail | null> {
+	async getPlayerDetail(context, playerId, eventId) {
 		if (!Number.isSafeInteger(playerId) || playerId <= 0) return null;
-		if (!Number.isSafeInteger(eventId) || eventId <= 0) return null;
-
-		const cacheKey = gqlCacheKey(context, playerDetailCacheKey(playerId, eventId));
-		const cached = await readPlayerDetailCache(context, cacheKey);
-		if (cached !== undefined) {
-			if (cached === null) return null;
-			const currentStatsContext = await resolvePlayerStatsContext(context, eventId);
-			if (
-				hasSameStatsAuthority(cached.statsContext, currentStatsContext) &&
-				(await hasSameRecentGameweekAuthority(
-					context,
-					cached.dataAvailability,
-					currentStatsContext
-				))
-			) {
-				recordDataAvailability(cached);
-				return cached;
-			}
-			context.logger.warn(
-				{ playerId, eventId, requestId: context.requestId },
-				"Expired player-detail stats authority"
-			);
-			try {
-				await context.redis.del(cacheKey);
-			} catch (error) {
-				context.logger.warn({ err: error, key: cacheKey }, "Failed to evict player-detail cache");
-			}
-			requestPlayerDetailCacheMemo(context).set(cacheKey, undefined);
-		}
-
-		const [player, statsContext, marketResult, currentEvent] = await Promise.all([
-			playersRepository.getPlayerById(context, playerId),
-			resolvePlayerStatsContext(context, eventId),
-			loadLatestMarketSnapshot(context, playerId),
-			getCurrentEvent(context),
-		]);
-		if (!player) {
-			await writeQueryCache(context, cacheKey, NULL_SENTINEL, QUERY_CACHE_TTL_SECONDS.METADATA);
-			requestPlayerDetailCacheMemo(context).set(cacheKey, null);
-			return null;
-		}
-		const resolvedEvent = await loadResolvedEventState(context, statsContext.asOfEventId);
-		const historicalTeam = await loadHistoricalTeamId(
-			context,
-			statsContext.season,
-			player.code,
-			statsContext.asOfEventId !== null &&
-				(currentEvent === null || statsContext.asOfEventId < currentEvent.id)
-				? statsContext.asOfEventId
-				: null,
-			player.teamId
-		);
-
-		const [fixtureDesk, seasonStatsLoad] = await Promise.all([
-			loadTeamFixtureDesk(context, historicalTeam.value, eventId),
-			getPlayerSeasonStatsLoadForContext(context, [playerId], statsContext),
-		]);
-		const seasonStats = seasonStatsLoad.stats.get(playerId) ?? null;
-		const recentGameweeks = await loadRecentGameweeks(
-			context,
-			playerId,
-			player.code,
-			statsContext,
-			currentEvent,
-			resolvedEvent,
-			historicalTeam.value,
-			fixtureDesk.value.fixtures,
-			fixtureDesk.availability
-		);
-		const seasonStatsAvailability = playerSeasonStatsAvailability(
-			statsContext,
-			seasonStats,
-			seasonStatsLoad.sourceAvailable
-		);
-		const detail = assemblePlayerDetail({
-			playerId,
-			player,
-			statsContext,
-			seasonStats,
-			seasonStatsAvailability,
-			market: marketResult.value,
-			marketAvailability: marketResult.availability,
-			historicalTeamAvailability: historicalTeam.availability,
-			marketMatchesStatsEvent:
-				statsContext.asOfEventId === null || currentEvent?.id === statsContext.asOfEventId,
-			teamShortName: fixtureDesk.value.teamShortName,
-			fixtures: fixtureDesk.value.fixtures,
-			fixturesAvailability: fixtureDesk.availability,
-			recentGameweeks: recentGameweeks.value,
-			recentGameweeksAvailability: recentGameweeks.availability,
-		});
-		if (detail.dataAvailability.isFullyAuthoritative) {
-			await writeQueryCache(
-				context,
-				cacheKey,
-				JSON.stringify(detail),
-				QUERY_CACHE_TTL_SECONDS.REPORTING
-			);
-		} else {
-			context.logger.warn(
-				{ playerId, eventId, requestId: context.requestId },
-				"Skipping shared player-detail cache for non-authoritative sections"
-			);
-		}
-		requestPlayerDetailCacheMemo(context).set(cacheKey, detail);
-		recordDataAvailability(detail);
-		return detail;
+		return (await loadPlayerDetails(context, [playerId], eventId)).get(playerId) ?? null;
 	},
 };

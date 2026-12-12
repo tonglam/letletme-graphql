@@ -102,6 +102,7 @@ function createContext(args: {
 	fromCalls?: string[];
 	lifecycleState?: "reference_only" | "completed" | "preseason" | "active" | "closed";
 	sourceCheckedAt?: string;
+	publishedAt?: string;
 	baselineVerifiedAt?: string | null;
 	recentAuthority?: boolean;
 }) {
@@ -180,7 +181,7 @@ function createContext(args: {
 		})
 	).flat();
 	const sourceCheckedAt = args.sourceCheckedAt ?? new Date().toISOString();
-	const publishedAt = new Date().toISOString();
+	const publishedAt = args.publishedAt ?? new Date().toISOString();
 	const baselineVerifiedAt =
 		args.baselineVerifiedAt === undefined ? publishedAt : args.baselineVerifiedAt;
 	const publicationRows = Array.from({ length: maxPublishedEvent }, (_, eventIndex) => ({
@@ -296,7 +297,29 @@ function createContext(args: {
 		},
 	} as never;
 	context.database = {
-		query: async () => ({ rows: tables["fpl.player_fixture_stats"] ?? [] }),
+		query: async (sql: string, values: unknown[]) => {
+			if (sql.includes("LATERAL")) {
+				const table = [
+					"fpl.player_market_snapshots",
+					"fpl.player_gameweek_stats",
+					"fpl.player_fixture_stats",
+				].find((name) => sql.includes(name))!;
+				fromCalls.push(table);
+				const key = table === "fpl.player_fixture_stats" ? "player_code" : "element_id";
+				return {
+					rows: (tables[table] ?? []).filter((row) =>
+						(values[1] as number[]).includes(Number((row as Record<string, unknown>)[key]))
+					),
+				};
+			}
+			const fixtures = tables["fpl.player_fixture_stats"] ?? [];
+			return {
+				rows: fixtures.filter((row) => {
+					const code = (row as { player_code?: number }).player_code;
+					return code === undefined || code === values[1];
+				}),
+			};
+		},
 	} as never;
 	return context;
 }
@@ -335,7 +358,126 @@ const fixtureRow = (overrides: Partial<Record<string, unknown>> = {}) => ({
 	...overrides,
 });
 
+const batchFixture = () => ({
+	currentEvent: { id: 4, isCurrent: true, finished: false },
+	sourceCheckedAt: new Date().toISOString(),
+	publishedAt: new Date().toISOString(),
+	tables: {
+		"fpl.player_market_snapshots": [
+			marketRow({ element_id: 9 }),
+			marketRow({ element_id: 10, selected_by_percent: "22.5" }),
+		],
+		"fpl.player_fixture_stats": [
+			{ season: "2627", player_code: 900, team_id: 2, event_id: 3, fixture_id: 17 },
+			{ season: "2627", player_code: 10010, team_id: 3, event_id: 3, fixture_id: 19 },
+		],
+		"fpl.player_event_snapshot_bundles": [
+			{ element_id: 9, event_id: 3, total_points: 55 },
+			{ element_id: 10, event_id: 3, total_points: 44 },
+		],
+		"fpl.player_gameweek_stats": [9, 10].map((id) => ({
+			element_id: id,
+			event_id: 3,
+			total_points: id,
+			minutes: 90,
+			starts: true,
+			goals_scored: 1,
+			assists: 0,
+			clean_sheets: 1,
+			saves: 0,
+			bonus: 2,
+			bps: 31,
+		})),
+	},
+});
+
 describe("playerDetailRepository", () => {
+	it("groups only distinct misses and keeps market, team and checkpoint evidence per player", async () => {
+		const fromCalls: string[] = [];
+		const args = batchFixture();
+		const context = createContext({ ...args, fromCalls });
+		const details = await playerDetailRepository.getPlayerDetails(context, [10, 9, 10, -1], 3);
+		expect([...details.keys()]).toEqual([10, 9]);
+		for (const table of [
+			"fpl.player_market_snapshots",
+			"fpl.player_fixture_stats",
+			"fpl.player_gameweek_stats",
+		]) {
+			expect(fromCalls.filter((name) => name === table)).toHaveLength(1);
+		}
+		for (const id of [9, 10]) {
+			const single = await playerDetailRepository.getPlayerDetail(createContext(args), id, 3);
+			const detail = details.get(id);
+			expect(detail?.teamShortName).toBe(id === 9 ? "BET" : "GAM");
+			expect(detail?.dataAvailability.recentGameweeks.state).toBe("READY");
+			expect(detail).toEqual(single);
+		}
+	});
+
+	for (const issue of ["missing", "duplicate", "stale", "wrong generation"] as const) {
+		it(`isolates a ${issue} section and caches only the authoritative sibling`, async () => {
+			const args = batchFixture();
+			const rows = args.tables["fpl.player_gameweek_stats"];
+			if (issue === "missing") rows.pop();
+			if (issue === "duplicate") rows.push({ ...rows[1]! });
+			if (issue === "stale")
+				args.tables["fpl.player_market_snapshots"][1]!.captured_at = "2020-01-01T00:00:00Z";
+			if (issue === "wrong generation") Object.assign(rows[1]!, { publication_generation: 42 });
+			const context = createContext(args);
+			const result = await playerDetailRepository.getPlayerDetails(context, [9, 10], 3);
+			expect(result.get(9)?.dataAvailability.isFullyAuthoritative).toBe(true);
+			const sibling = result.get(10)?.dataAvailability;
+			expect(sibling?.isFullyAuthoritative).toBe(false);
+			if (issue === "stale") expect(sibling?.market.state).toBe("STALE");
+			else
+				expect(sibling?.recentGameweeks.reasonCode).toBe(
+					issue === "wrong generation"
+						? "recent_gameweeks_publication_mismatch"
+						: "recent_gameweeks_player_rows_incomplete"
+				);
+			const redis = context.redis as unknown as TestRedis;
+			expect(redis.values.has(gqlCacheKey(context, playerDetailCacheKey(9, 3)))).toBe(true);
+			expect(redis.values.has(gqlCacheKey(context, playerDetailCacheKey(10, 3)))).toBe(false);
+		});
+	}
+
+	it("only reads missing sections after validating full and mixed cache hits", async () => {
+		const args = batchFixture();
+		const initial = createContext(args);
+		const expected = await playerDetailRepository.getPlayerDetails(initial, [9, 10], 3);
+		const redis = initial.redis as unknown as TestRedis;
+		for (const hits of [2, 1]) {
+			const calls: string[] = [];
+			const context = createContext({ ...args, fromCalls: calls });
+			for (const id of [9, 10].slice(0, hits)) {
+				const key = gqlCacheKey(context, playerDetailCacheKey(id, 3));
+				const raw = redis.values.get(key);
+				if (!raw) throw new Error("missing authoritative test value");
+				(context.redis as unknown as TestRedis).values.set(key, raw);
+			}
+			const details = await playerDetailRepository.getPlayerDetails(context, [9, 10], 3);
+			expect(details).toEqual(expected);
+			expect(calls.filter((name) => name === "fpl.player_market_snapshots")).toHaveLength(2 - hits);
+			expect(calls.filter((name) => name === "fpl.player_gameweek_stats")).toHaveLength(2 - hits);
+		}
+	});
+
+	it("does not batch negative cache hits or unknown players with a real miss", async () => {
+		const calls: string[] = [];
+		const context = createContext({
+			currentEvent: null,
+			fromCalls: calls,
+			tables: { "fpl.player_market_snapshots": [marketRow({ element_id: 9 })] },
+		});
+		const redis = context.redis as unknown as TestRedis;
+		redis.values.set(gqlCacheKey(context, playerDetailCacheKey(10, 1)), "__pd:null__");
+		const result = await playerDetailRepository.getPlayerDetails(context, [10, 99999, 9], 1);
+		expect(result.get(10)).toBeNull();
+		expect(result.get(99999)).toBeNull();
+		expect(result.get(9)?.id).toBe(9);
+		expect(calls.filter((name) => name === "fpl.player_market_snapshots")).toHaveLength(1);
+	});
+
 	it("batch-reads two detail cache keys with one Redis MGET", async () => {
 		const context = createContext({
 			currentEvent: null,
@@ -379,7 +521,14 @@ describe("playerDetailRepository", () => {
 			currentEvent: { id: 3, isCurrent: true, finished: false },
 			fromCalls,
 			tables: {
-				"fpl.player_market_snapshots": [marketRow()],
+				"fpl.player_market_snapshots": [
+					marketRow({ element_id: 9 }),
+					marketRow({ element_id: 10 }),
+				],
+				"fpl.player_fixture_stats": [
+					{ player_code: 900, event_id: 3, team_id: 1 },
+					{ player_code: 10010, event_id: 3, team_id: 1 },
+				],
 				"fpl.player_event_snapshot_bundles": [
 					{ element_id: 9, event_id: 3, total_points: 55 },
 					{ element_id: 10, event_id: 3, total_points: 44 },
