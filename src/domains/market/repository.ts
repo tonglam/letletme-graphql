@@ -169,6 +169,15 @@ export function buildMarketAvailabilityPage(
 	};
 }
 
+// Keep the window and its predecessor in the same narrow shape before LAG and JSON aggregation.
+const MARKET_SNAPSHOT_COLUMNS = `
+	snapshot.snapshot_date, snapshot.captured_at, snapshot.element_id, snapshot.player_code,
+	snapshot.web_name, snapshot.team_id, snapshot.team_name, snapshot.team_short_name,
+	snapshot.element_type, snapshot.position, snapshot.price, snapshot.selected_by_percent,
+	snapshot.transfers_in, snapshot.transfers_out, snapshot.status, snapshot.news,
+	snapshot.news_added, snapshot.chance_of_playing_this_round, snapshot.chance_of_playing_next_round
+`;
+
 export const MARKET_QUERY = `
 	WITH raw_bounds AS (
 		SELECT MIN(snapshot_date) AS baseline_date, MAX(snapshot_date) AS latest_date
@@ -180,7 +189,7 @@ export const MARKET_QUERY = `
 			$4::timestamptz AS latest_captured_at
 		FROM raw_bounds
 	), window_rows AS (
-		SELECT snapshot.*
+		SELECT ${MARKET_SNAPSHOT_COLUMNS}
 		FROM fpl.player_market_snapshots snapshot
 		CROSS JOIN bounds
 		WHERE snapshot.season_id = $1
@@ -195,16 +204,21 @@ export const MARKET_QUERY = `
 		FROM window_rows
 		GROUP BY element_id
 	), first_seen AS (
-		SELECT element_id, MIN(snapshot_date) AS first_observed_date
-		FROM fpl.player_market_snapshots
-		WHERE season_id = $1
-		GROUP BY element_id
+		SELECT element.element_id, first.first_observed_date
+		FROM window_elements element
+		CROSS JOIN LATERAL (
+			SELECT snapshot_date AS first_observed_date
+			FROM fpl.player_market_snapshots
+			WHERE season_id = $1 AND element_id = element.element_id
+			ORDER BY snapshot_date
+			LIMIT 1
+		) first
 	), predecessors AS (
 		SELECT predecessor.*
 		FROM window_elements element
 		CROSS JOIN bounds
 		CROSS JOIN LATERAL (
-			SELECT snapshot.*
+			SELECT ${MARKET_SNAPSHOT_COLUMNS}
 			FROM fpl.player_market_snapshots snapshot
 			WHERE snapshot.season_id = $1
 			  AND snapshot.element_id = element.element_id
