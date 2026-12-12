@@ -169,6 +169,9 @@ type EntryLiveInput = {
 		contentUpdatedAt: string;
 		picks: Exactly15Picks;
 		chip: string | null;
+		transferCount?: number;
+		reportedEventPoints?: number;
+		assistantManagerPoints?: unknown;
 		transferCost: number;
 	};
 	previousTotals: {
@@ -1272,14 +1275,25 @@ export const GLOBAL_CHECKPOINT_EXACT_SQL = `
 export const ENTRY_CHECKPOINT_SQL = `
 	WITH head AS (
 		SELECT entry_id, publication_id, generation, picks_base_revision, content_sha256, row_count,
-			source_checked_at, content_updated_at, checkpointed_at, state
+				source_checked_at, content_updated_at, checkpointed_at, state, input_payload
 		FROM competition.entry_event_pick_heads
-		WHERE season_id = $1 AND entry_id = ANY($2::integer[]) AND event_id = $3 AND state = 'COMPLETE'
+		WHERE season_id = $1 AND entry_id = ANY($2::integer[]) AND event_id = $3
+				AND state = 'COMPLETE' AND row_count = 15 AND input_payload IS NOT NULL
 	), picks AS (
-		SELECT p.entry_id, p.position, p.element_id, p.multiplier, p.is_captain, p.is_vice_captain,
-			p.active_chip, p.transfers_cost
+		SELECT p.entry_id, jsonb_agg(jsonb_build_object(
+				'element', p.element_id,
+				'position', p.position,
+				'multiplier', p.multiplier,
+				'isCaptain', p.is_captain,
+				'isViceCaptain', p.is_vice_captain
+			) ORDER BY p.position) AS picks,
+			MAX(p.active_chip::text) AS chip, MAX(p.transfers) AS transfers,
+			MAX(p.transfers_cost) AS transfers_cost, MAX(p.source_updated_at) AS newest_pick
 		FROM competition.entry_event_picks p
 		WHERE p.season_id = $1 AND p.entry_id = ANY($2::integer[]) AND p.event_id = $3
+		GROUP BY p.entry_id
+		HAVING count(*) = 15 AND bool_and(p.position = 1 OR
+				(p.active_chip IS NULL AND p.transfers IS NULL AND p.transfers_cost IS NULL))
 	), final_result AS (
 		SELECT DISTINCT ON (result.entry_id) result.entry_id, result.event_points, result.overall_points, result.event_picks,
 			result.automatic_substitutions, result.rich_synced_at, event.data_checked_at
@@ -1289,33 +1303,21 @@ export const ENTRY_CHECKPOINT_SQL = `
 		WHERE result.season_id = $1
 			AND result.entry_id = ANY($2::integer[])
 			AND result.event_id = $3
-			AND result.rich_synced_at IS NOT NULL
-			AND event.finished = true
-			AND event.data_checked = true
-			AND (event.data_checked_at IS NULL OR result.rich_synced_at >= event.data_checked_at)
+			AND event.finished = true AND event.data_checked = true
+			AND result.rich_synced_at >= event.data_checked_at
 		ORDER BY result.entry_id, result.rich_synced_at DESC
 	)
-	SELECT head.*, COALESCE(jsonb_agg(jsonb_build_object(
-		'element', picks.element_id,
-		'position', picks.position,
-		'multiplier', picks.multiplier,
-		'isCaptain', picks.is_captain,
-		'isViceCaptain', picks.is_vice_captain
-	) ORDER BY picks.position) FILTER (WHERE picks.position IS NOT NULL), '[]'::jsonb) AS picks,
-		MAX(picks.active_chip::text) AS chip,
-		MAX(picks.transfers_cost) AS transfers_cost,
+	SELECT head.*, picks.chip, picks.transfers, picks.transfers_cost,
+		picks.picks = (head.input_payload::jsonb #> '{picksBase,picks}') AS picks_match,
 		final_result.event_points AS final_event_points,
 		final_result.overall_points AS final_total_points,
 		final_result.event_picks AS final_picks,
 		final_result.automatic_substitutions AS final_automatic_substitutions,
 		final_result.rich_synced_at AS final_source_checked_at,
-		final_result.data_checked_at AS data_checked_at
-	FROM head LEFT JOIN picks ON picks.entry_id = head.entry_id
+		to_char(final_result.data_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS data_checked_at
+	FROM head JOIN picks ON picks.entry_id = head.entry_id AND picks.newest_pick <= head.source_checked_at
 		LEFT JOIN final_result ON final_result.entry_id = head.entry_id
-	GROUP BY head.entry_id, head.publication_id, head.generation, head.picks_base_revision, head.content_sha256,
-		head.row_count, head.source_checked_at, head.content_updated_at, head.checkpointed_at, head.state,
-		final_result.entry_id, final_result.event_points, final_result.overall_points, final_result.event_picks,
-		final_result.automatic_substitutions, final_result.rich_synced_at, final_result.data_checked_at
+	WHERE final_result.entry_id IS NULL OR head.source_checked_at >= final_result.data_checked_at
 `;
 
 /** Exact SQL/result-shape probes for the V2 PostgreSQL fallback reader. */
@@ -1468,6 +1470,12 @@ export const LIVE_POINTS_V2_DATA_SQL_CONTRACT: readonly DataSqlContractProbe[] =
 				pgType: "text",
 			},
 			{ relation: "competition.entry_event_pick_heads", column: "content_sha256", pgType: "text" },
+			{
+				relation: "competition.entry_event_pick_heads",
+				column: "input_payload",
+				pgType: "jsonb",
+				acceptedPgTypes: ["json"],
+			},
 			{ relation: "competition.entry_event_pick_heads", column: "row_count", pgType: "smallint" },
 			{
 				relation: "competition.entry_event_pick_heads",
@@ -1494,6 +1502,12 @@ export const LIVE_POINTS_V2_DATA_SQL_CONTRACT: readonly DataSqlContractProbe[] =
 				relation: "competition.entry_event_picks",
 				column: "active_chip",
 				pgType: "competition.chip",
+			},
+			{ relation: "competition.entry_event_picks", column: "transfers", pgType: "integer" },
+			{
+				relation: "competition.entry_event_picks",
+				column: "source_updated_at",
+				pgType: "timestamp with time zone",
 			},
 			{ relation: "competition.entry_event_picks", column: "transfers_cost", pgType: "integer" },
 			{ relation: "competition.entry_event_results", column: "event_points", pgType: "integer" },
@@ -1710,7 +1724,6 @@ const parseDatabaseEntryRow = (
 			integer(row.entry_id) !== entryId ||
 			row.state !== "COMPLETE" ||
 			integer(row.row_count) !== 15 ||
-			integer(row.generation) === null ||
 			typeof row.publication_id !== "string" ||
 			row.publication_id.length === 0 ||
 			typeof row.picks_base_revision !== "string" ||
@@ -1722,97 +1735,112 @@ const parseDatabaseEntryRow = (
 		const sourceCheckedAt = dbIso(row.source_checked_at);
 		const contentUpdatedAt = dbIso(row.content_updated_at);
 		const checkpointedAt = dbIso(row.checkpointed_at);
-		const picks = jsonValue(row.picks);
+		if (!sourceCheckedAt || !contentUpdatedAt || !checkpointedAt || row.picks_match !== true)
+			return null;
+		const input = jsonValue(row.input_payload);
+		if (!validInput(input, season, eventId, entryId)) return null;
+		const base = input.picksBase;
+		const transferCount = safeInteger(row.transfers);
+		const transferCost = safeInteger(row.transfers_cost);
+		// Data binds two different things. The content hash covers the fifteen
+		// durable rows. The base revision also covers the reported score and the
+		// provider-bound manager fact retained in the accepted semantic payload.
 		if (
-			!sourceCheckedAt ||
-			!contentUpdatedAt ||
-			!checkpointedAt ||
-			!Array.isArray(picks) ||
-			picks.length !== 15 ||
-			!picks.every(validPick)
+			transferCount === null ||
+			transferCount < 0 ||
+			transferCost === null ||
+			base.transferCount !== transferCount ||
+			base.transferCost !== transferCost ||
+			base.chip !== row.chip ||
+			base.revision !== row.picks_base_revision ||
+			safeInteger(base.reportedEventPoints) === null
 		)
 			return null;
-		const finalPicks = normalizeFinalPicks(row.final_picks);
-		const finalAutomaticSubs = finalPicks
-			? normalizeFinalAutomaticSubs(
-					row.final_automatic_substitutions,
-					new Set(finalPicks.map((pick) => pick.element))
+		const facts = { picks: base.picks, chip: base.chip, transferCount, transferCost };
+		if (
+			hash(facts) !== row.content_sha256 ||
+			hash({
+				...facts,
+				reportedEventPoints: base.reportedEventPoints,
+				assistantManagerPoints: base.assistantManagerPoints ?? null,
+			}) !== base.revision
+		)
+			return null;
+		const totals = input.previousTotals;
+		if (
+			totals &&
+			totals.revision !==
+				hash({ throughEventId: totals.throughEventId, totalPoints: totals.totalPoints })
+		)
+			return null;
+
+		// Keep the exact revision vector in the checkpoint. A later result must
+		// never be spliced into an older entry input.
+		const final = input.finalResult;
+		const adjustment = input.officialAdjustment;
+		if (final) {
+			const finalPicks = normalizeFinalPicks(row.final_picks);
+			const finalSubs = finalPicks
+				? normalizeFinalAutomaticSubs(
+						row.final_automatic_substitutions,
+						new Set(finalPicks.map((p) => p.element))
+					)
+				: null;
+			const finalSource = dbIso(row.final_source_checked_at);
+			const boundary = dbIso(row.data_checked_at);
+			if (
+				!adjustment ||
+				!finalPicks ||
+				!finalSubs ||
+				!finalSource ||
+				!boundary ||
+				Date.parse(finalSource) < Date.parse(boundary) ||
+				Date.parse(sourceCheckedAt) < Date.parse(boundary) ||
+				final.score.eventPoints !== integer(row.final_event_points) ||
+				final.score.totalPoints !== integer(row.final_total_points) ||
+				stable(final.picks) !== stable(finalPicks)
+			)
+				return null;
+			const orderedSubs = (subs: typeof finalSubs) =>
+				stable([...subs].sort((a, b) => a.inElement - b.inElement || a.outElement - b.outElement));
+			if (
+				orderedSubs(final.automaticSubs) !== orderedSubs(finalSubs) ||
+				orderedSubs(adjustment.automaticSubs) !== orderedSubs(finalSubs) ||
+				adjustment.multipliers.some(
+					(item) =>
+						finalPicks.find((p) => p.element === item.element)?.multiplier !== item.multiplier
 				)
-			: null;
-		const finalEventPoints = integer(row.final_event_points);
-		const finalTotalPoints = integer(row.final_total_points);
-		const finalSourceCheckedAt = dbIso(row.final_source_checked_at);
-		const dataCheckedAt = dbIso(row.data_checked_at);
-		const finalEvidenceValid = Boolean(
-			finalPicks &&
-			finalAutomaticSubs &&
-			finalEventPoints !== null &&
-			(finalTotalPoints === null || Number.isSafeInteger(finalTotalPoints)) &&
-			finalSourceCheckedAt &&
-			(!dataCheckedAt || Date.parse(finalSourceCheckedAt) >= Date.parse(dataCheckedAt))
-		);
-		const finalResultRevision = finalEvidenceValid
-			? hash({
-					dataCheckedAt,
-					score: { eventPoints: finalEventPoints, totalPoints: finalTotalPoints },
-					picks: finalPicks,
-					automaticSubs: finalAutomaticSubs,
-				})
-			: null;
-		const officialAdjustmentRevision = finalEvidenceValid
-			? hash({
-					dataCheckedAt,
-					multipliers: finalPicks!.map((pick) => ({
-						element: pick.element,
-						multiplier: pick.multiplier,
-					})),
-					automaticSubs: finalAutomaticSubs,
-				})
-			: null;
-		const input: EntryLiveInput = {
-			contractVersion: LIVE_POINTS_CONTRACT_VERSION,
-			season,
-			eventId,
-			entryId,
-			picksBase: {
-				revision: row.picks_base_revision,
-				contentUpdatedAt,
-				picks: picks as Exactly15Picks,
-				chip: typeof row.chip === "string" ? row.chip : null,
-				transferCost: integer(row.transfers_cost) ?? 0,
-			},
-			previousTotals: null,
-			officialAdjustment: finalEvidenceValid
-				? {
-						revision: officialAdjustmentRevision!,
-						multipliers: finalPicks!.map((pick) => ({
-							element: pick.element,
-							multiplier: pick.multiplier,
-						})),
-						automaticSubs: finalAutomaticSubs!,
-					}
-				: null,
-			finalResult: finalEvidenceValid
-				? {
-						revision: finalResultRevision!,
-						score: { eventPoints: finalEventPoints!, totalPoints: finalTotalPoints },
-						picks: finalPicks!,
-						automaticSubs: finalAutomaticSubs!,
-					}
-				: null,
-		};
-		const expectedContentHash = hash({
-			picks,
-			chip: typeof row.chip === "string" ? row.chip : null,
-			transferCost: integer(row.transfers_cost) ?? 0,
-		});
-		if (
-			row.content_sha256 !== expectedContentHash ||
-			row.picks_base_revision !== expectedContentHash ||
-			!validInput(input, season, eventId, entryId)
-		)
-			return null;
-		const generation = integer(row.generation) as number;
+			)
+				return null;
+			// Data publishes with PostgreSQL microseconds and its durable rebuild
+			// uses Date.toISOString(). A score correction keeps the original
+			// adjustment, so each hash must independently bind to this boundary.
+			const stamps = [boundary, new Date(boundary).toISOString()];
+			if (
+				!stamps.some(
+					(dataCheckedAt) =>
+						final.revision ===
+						hash({
+							dataCheckedAt,
+							score: final.score,
+							picks: finalPicks,
+							automaticSubs: final.automaticSubs,
+						})
+				) ||
+				!stamps.some(
+					(dataCheckedAt) =>
+						adjustment.revision ===
+						hash({
+							dataCheckedAt,
+							multipliers: adjustment.multipliers,
+							automaticSubs: adjustment.automaticSubs,
+						})
+				)
+			)
+				return null;
+		} else if (adjustment || row.final_source_checked_at !== null) return null;
+		const generation = integer(row.generation);
+		if (generation === null || !Number.isSafeInteger(generation) || generation < 1) return null;
 		return {
 			publication: {
 				contractVersion: LIVE_POINTS_CONTRACT_VERSION,
@@ -1821,7 +1849,7 @@ const parseDatabaseEntryRow = (
 				season,
 				eventId,
 				entryId,
-				state: finalEvidenceValid ? "FINAL" : "PROVISIONAL",
+				state: final ? "FINAL" : "PROVISIONAL",
 				sourceCheckedAt,
 				publishedAt: checkpointedAt,
 				checkpointedAt,
