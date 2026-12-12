@@ -3,7 +3,7 @@ import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { Pool } from "pg";
 import { createDatabaseExecutor } from "../../src/infra/database";
-import { dbPool, DatabasePool } from "../../src/infra/db-pool";
+import { DatabasePool } from "../../src/infra/db-pool";
 import { ExecutionScope } from "../../src/infra/execution-scope";
 
 const enabled = process.env.RUN_DATABASE_EXECUTION_INTEGRATION === "1";
@@ -36,7 +36,6 @@ suite("real PostgreSQL execution boundary (disposable fixture only)", () => {
 	};
 	afterAll(async () => {
 		await pool?.end();
-		await dbPool.end();
 	});
 
 	it("applies the local read-only timeout without startup options and does not leak it", async () => {
@@ -102,15 +101,22 @@ suite("real PostgreSQL execution boundary (disposable fixture only)", () => {
 	});
 
 	it("survives termination of its own idle fixture backend and recovers queries", async () => {
-		const client = await dbPool.connect();
+		const client = await pool.connect();
 		const pid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-		const observed = new Promise<void>((resolve) => dbPool.once("error", () => resolve()));
-		client.release();
+		const observed = new Promise<void>((resolve) => pool.once("error", () => resolve()));
+		await client.release();
 		// This suite rejects non-loopback endpoints. Only its own idle backend
 		// is terminated; the application handler must keep the process alive.
-		await poolQuery("SELECT pg_terminate_backend($1)", [pid]);
+		const observer = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
+		try {
+			await observer.query("SELECT pg_terminate_backend($1)", [pid]);
+		} finally {
+			await observer.end();
+		}
 		await observed;
-		const recovered = await createDatabaseExecutor().query("SELECT pg_backend_pid() AS pid");
+		const recovered = await createDatabaseExecutor(undefined, () => pool.connect()).query(
+			"SELECT pg_backend_pid() AS pid"
+		);
 		expect(recovered.rows[0].pid).not.toBe(pid);
 	});
 
