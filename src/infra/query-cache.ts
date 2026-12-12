@@ -24,8 +24,11 @@ export const writeQueryCache = async (
 	try {
 		await context.redis.set(key, value, "EX", ttlSeconds);
 		return true;
-	} catch (error) {
-		context.logger.warn({ err: error, key, ttlSeconds }, "Failed to write GraphQL query cache");
+	} catch {
+		context.logger.warn(
+			{ requestId: context.requestId, ttlSeconds },
+			"Failed to write GraphQL query cache"
+		);
 		return false;
 	}
 };
@@ -34,8 +37,8 @@ export const deleteQueryCache = async (context: GraphQLContext, key: string): Pr
 	try {
 		await context.redis.del(key);
 		return true;
-	} catch (error) {
-		context.logger.warn({ err: error, key }, "Failed to delete GraphQL query cache");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "Failed to delete GraphQL query cache");
 		return false;
 	}
 };
@@ -50,8 +53,8 @@ export const readJsonQueryCache = async <T>(
 	let raw: string | null;
 	try {
 		raw = await context.redis.get(key);
-	} catch (error) {
-		context.logger.warn({ err: error, key }, "Failed to read GraphQL query cache");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "Failed to read GraphQL query cache");
 		return undefined;
 	}
 	if (raw === null) return undefined;
@@ -59,8 +62,8 @@ export const readJsonQueryCache = async <T>(
 		const decoded = decode(JSON.parse(raw) as unknown);
 		if (decoded !== null) return decoded;
 		throw new Error("GraphQL query cache codec rejected value");
-	} catch (error) {
-		context.logger.warn({ err: error, key }, "Malformed GraphQL query cache");
+	} catch {
+		context.logger.warn({ requestId: context.requestId }, "Malformed GraphQL query cache");
 		await deleteQueryCache(context, key);
 		return undefined;
 	}
@@ -75,8 +78,11 @@ export const readJsonQueryCacheBatch = async <T>(
 	let rawValues: Array<string | null>;
 	try {
 		rawValues = await context.redis.mget(...keys);
-	} catch (error) {
-		context.logger.warn({ err: error, keys }, "Failed to read GraphQL query cache batch");
+	} catch {
+		context.logger.warn(
+			{ requestId: context.requestId, keyCount: keys.length },
+			"Failed to read GraphQL query cache batch"
+		);
 		return keys.map(() => undefined);
 	}
 	return Promise.all(
@@ -87,8 +93,8 @@ export const readJsonQueryCacheBatch = async <T>(
 				const decoded = decode(JSON.parse(raw) as unknown);
 				if (decoded !== null) return decoded;
 				throw new Error("GraphQL query cache codec rejected value");
-			} catch (error) {
-				context.logger.warn({ err: error, key }, "Malformed GraphQL query cache");
+			} catch {
+				context.logger.warn({ requestId: context.requestId }, "Malformed GraphQL query cache");
 				await deleteQueryCache(context, key);
 				return undefined;
 			}

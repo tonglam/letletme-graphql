@@ -86,7 +86,6 @@ describe("requestEntryInfoSync", () => {
 
 		expect(warn).toHaveBeenCalledWith(
 			{
-				entryId: 424242,
 				eventId: 8,
 				reason: "LETLETME_DATA_URL is not configured",
 				requestId: "req-entry-picks",

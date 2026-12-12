@@ -631,6 +631,28 @@ describe("entriesService entry lookup fallback", () => {
 		expect(fetches).toBe(1);
 	});
 
+	it("keeps negative cache failures traceable without logging the key or dependency error", async () => {
+		entriesRepository.getEntryById = async () => null;
+		globalThis.fetch = (async () =>
+			new Response("missing", { status: 404 })) as unknown as typeof fetch;
+		const warnings: unknown[] = [];
+		const fail = async (key: string) => {
+			throw new Error(key, { cause: new Error("nested-detail") });
+		};
+		const context = {
+			currentSeason: { seasonId: 2026, seasonCode: "2627" },
+			dataRevision: "core-5",
+			requestId: "negative-request",
+			redis: { get: fail, set: fail },
+			logger: { warn: (fields: unknown) => warnings.push(fields) },
+		} as unknown as GraphQLContext;
+		expect((await entriesService.lookupEntryById(context, 8421975)).status).toBe("NOT_FOUND");
+		expect(warnings).toEqual([
+			{ requestId: "negative-request" },
+			{ requestId: "negative-request", ttlSeconds: 60 },
+		]);
+	});
+
 	it("does not cache transient FPL failures and caps distinct admissions at eight", async () => {
 		entriesRepository.getEntryById = async () => null;
 		let fetches = 0;
@@ -732,16 +754,18 @@ describe("entriesService.lookupEntryById", () => {
 	});
 
 	it("maps a database failure to a retryable UNAVAILABLE result", async () => {
+		const logs: unknown[] = [];
 		entriesRepository.getEntryById = async (_context, _entryId) => {
-			throw new Error("database offline");
+			throw new Error("database offline /entry/8421975", { cause: new Error("nested-detail") });
 		};
 		const result = await entriesService.lookupEntryById(
 			{
 				requestId: "entry-lookup-test",
-				logger: { error: () => undefined },
+				logger: { error: (fields: unknown) => logs.push(fields) },
 			} as unknown as GraphQLContext,
-			101
+			8421975
 		);
+		expect(logs).toEqual([{ requestId: "entry-lookup-test" }]);
 		expect(result).toMatchObject({
 			status: "UNAVAILABLE",
 			retryable: true,
@@ -898,6 +922,7 @@ describe("entriesService.lookupEntryById", () => {
 		expect(result.entry?.id).toBe(505);
 		expect(sharedWrites).toBe(0);
 		expect(warnings.some((fields) => fields.requestId === "entry-lookup-test")).toBe(true);
+		expect(JSON.stringify(warnings)).not.toContain("505");
 	});
 
 	it("memoizes FPL persistence within a request and retries in a new request", async () => {

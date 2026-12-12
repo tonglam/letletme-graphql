@@ -23,6 +23,7 @@ describe("GraphQL query cache policy", () => {
 	it("treats Redis writes and deletes as best-effort", async () => {
 		const warnings: unknown[] = [];
 		const context = {
+			requestId: "cache-request",
 			redis: {
 				set: async () => {
 					throw new Error("cache unavailable");
@@ -37,6 +38,10 @@ describe("GraphQL query cache policy", () => {
 		await expect(writeQueryCache(context, "key", "value", 60)).resolves.toBe(false);
 		await expect(deleteQueryCache(context, "key")).resolves.toBe(false);
 		expect(warnings).toHaveLength(2);
+		expect(warnings.map((args) => (args as unknown[])[0])).toEqual([
+			{ requestId: "cache-request", ttlSeconds: 60 },
+			{ requestId: "cache-request" },
+		]);
 	});
 
 	it("rejects non-expiring query-cache writes", async () => {
