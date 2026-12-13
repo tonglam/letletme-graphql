@@ -2862,10 +2862,18 @@ const groupManagerTransfers = (snapshot: LoadedSnapshotEntry): MyFplTransferGame
 		transferCounts.set(move.eventId, (transferCounts.get(move.eventId) ?? 0) + 1);
 	}
 	if (
-		snapshot.payload.review.timeline.some(
-			(row) =>
+		snapshot.payload.review.timeline.some((row) => {
+			// FPL reports zero counted transfers on unlimited-transfer chips even with recorded moves.
+			if (
+				row.eventTransfers === 0 &&
+				row.eventTransfersCost === 0 &&
+				(row.eventChip === "WILDCARD" || row.eventChip === "FREE_HIT")
+			)
+				return false;
+			return (
 				row.eventTransfers < 0 || (transferCounts.get(row.eventId) ?? 0) !== row.eventTransfers
-		) ||
+			);
+		}) ||
 		snapshot.payload.review.transfers.some((move) => !timelineByEvent.has(move.eventId))
 	) {
 		return null;
