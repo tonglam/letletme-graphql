@@ -1513,34 +1513,38 @@ async function loadPlayerDetails(
 	const resolvedEvent = await loadResolvedEventState(context, statsContext.asOfEventId);
 	await Promise.all(
 		missing.map(async ({ player, playerId, cacheKey }) => {
-			const [marketResult, historicalTeam, seasonStatsLoad] = await Promise.all([
-				loadLatestMarketSnapshot(context, playerId, batch),
-				loadHistoricalTeamId(
-					context,
-					statsContext.season,
-					player.code,
-					historicalEventId,
-					player.teamId,
-					batch
-				),
-				getPlayerSeasonStatsLoadForContext(context, [playerId], statsContext),
-				// Start the request-shared checkpoint read while independent sections load.
-				readRecentGameweekAuthority(context, statsContext),
-			]);
-			const fixtureDesk = await loadTeamFixtureDesk(context, historicalTeam.value, eventId);
+			const [marketResult, seasonStatsLoad, { historicalTeam, fixtureDesk, recentGameweeks }] =
+				await Promise.all([
+					loadLatestMarketSnapshot(context, playerId, batch),
+					getPlayerSeasonStatsLoadForContext(context, [playerId], statsContext),
+					(async () => {
+						const historicalTeam = await loadHistoricalTeamId(
+							context,
+							statsContext.season,
+							player.code,
+							historicalEventId,
+							player.teamId,
+							batch
+						);
+						const fixtureDesk = await loadTeamFixtureDesk(context, historicalTeam.value, eventId);
+						const recentGameweeks = await loadRecentGameweeks(
+							context,
+							playerId,
+							player.code,
+							statsContext,
+							currentEvent,
+							resolvedEvent,
+							historicalTeam.value,
+							fixtureDesk.value.fixtures,
+							fixtureDesk.availability,
+							batch
+						);
+
+						return { historicalTeam, fixtureDesk, recentGameweeks };
+					})(),
+					readRecentGameweekAuthority(context, statsContext),
+				]);
 			const seasonStats = seasonStatsLoad.stats.get(playerId) ?? null;
-			const recentGameweeks = await loadRecentGameweeks(
-				context,
-				playerId,
-				player.code,
-				statsContext,
-				currentEvent,
-				resolvedEvent,
-				historicalTeam.value,
-				fixtureDesk.value.fixtures,
-				fixtureDesk.availability,
-				batch
-			);
 			const seasonStatsAvailability = playerSeasonStatsAvailability(
 				statsContext,
 				seasonStats,
