@@ -2139,8 +2139,15 @@ describe("My FPL review repository", () => {
 		expect(review.transfers[0]?.transfers[0]?.elementInWebName).toBe("In");
 	});
 
-	it("rejects contradictory transfer counts in a daily snapshot", async () => {
-		{
+	for (const [eventChip, eventTransfers, eventTransfersCost, state] of [
+		["WILDCARD", 0, 0, "READY"],
+		["FREE_HIT", 0, 0, "READY"],
+		["NONE", 0, 0, "PENDING"],
+		["BENCH_BOOST", 0, 0, "PENDING"],
+		["FREE_HIT", 2, 0, "PENDING"],
+		["WILDCARD", 0, 4, "PENDING"],
+	] as const) {
+		it(`checks one transfer against ${eventChip} count ${eventTransfers} cost ${eventTransfersCost}`, async () => {
 			const payload = snapshotPayload();
 			const fixture = makeFixture({
 				publicationRows: [snapshotPublicationRow],
@@ -2152,16 +2159,25 @@ describe("My FPL review repository", () => {
 							...payload.review,
 							timeline: payload.review.timeline.map((row) => ({
 								...row,
-								eventTransfers: 0,
+								eventChip,
+								eventTransfers,
+								eventTransfersCost,
 							})),
 						},
 					},
 				},
 			});
 			const review = await fixture.repository.loadManagerReview(fixture.context);
-			expect(review.state).toBe("PENDING");
-		}
-	});
+			expect(review.state).toBe(state);
+			if (state === "READY") {
+				expect(review.transfers[0]?.eventTransfers).toBe(0);
+				expect(review.transfers[0]?.transfers).toHaveLength(1);
+				expect(review.transfers[0]?.transfers[0]?.elementInWebName).toBe(
+					payload.review.transfers[0]?.elementInWebName
+				);
+			}
+		});
+	}
 
 	it("validates tournament board pagination, pushes range to SQL, and warms its cache", async () => {
 		const boardSnapshot = snapshotBoardRow();
