@@ -100,6 +100,7 @@ function createContext(args: {
 	currentEvent: Record<string, unknown> | null;
 	tables: TableRows;
 	fromCalls?: string[];
+	marketGate?: Promise<void>;
 	lifecycleState?: "reference_only" | "completed" | "preseason" | "active" | "closed";
 	sourceCheckedAt?: string;
 	publishedAt?: string;
@@ -305,6 +306,7 @@ function createContext(args: {
 					"fpl.player_fixture_stats",
 				].find((name) => sql.includes(name))!;
 				fromCalls.push(table);
+				if (table === "fpl.player_market_snapshots" && args.marketGate) await args.marketGate;
 				const key = table === "fpl.player_fixture_stats" ? "player_code" : "element_id";
 				return {
 					rows: (tables[table] ?? []).filter((row) =>
@@ -392,6 +394,24 @@ const batchFixture = () => ({
 });
 
 describe("playerDetailRepository", () => {
+	it("starts recent gameweek reads without waiting for the market batch", async () => {
+		const fromCalls: string[] = [];
+		let release!: () => void;
+		const marketGate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const context = createContext({ ...batchFixture(), fromCalls, marketGate });
+		const pending = playerDetailRepository.getPlayerDetails(context, [9, 10], 3);
+		// The fixture resolves all other reads in microtasks.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const started = [...fromCalls];
+		release();
+		const details = await pending;
+		expect(started).toContain("fpl.player_market_snapshots");
+		expect(started).toContain("fpl.player_gameweek_stats");
+		expect(details.size).toBe(2);
+	});
+
 	it("groups only distinct misses and keeps market, team and checkpoint evidence per player", async () => {
 		const fromCalls: string[] = [];
 		const args = batchFixture();
