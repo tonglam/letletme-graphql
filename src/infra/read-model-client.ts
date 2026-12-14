@@ -275,21 +275,36 @@ const READ_MODEL_DEFINITIONS: Readonly<Record<ReadModel, ReadModelDefinition>> =
 		`,
 	},
 	[READ_MODELS.playerEventSnapshotPublications]: {
-		sourceRelations: ["fpl.player_event_snapshot_publications"],
+		sourceRelations: [
+			"fpl.player_event_snapshot_publications",
+			"fpl.player_event_snapshots",
+			"fpl.players",
+			"fpl.teams",
+		],
+		// Count the same joined population as the bundle in this statement.
+		// Never ship one copy of the publication header per player.
 		sql: `
-			SELECT
-				event_id,
-				revision,
-				source_checked_at,
-				published_at,
-				row_count,
-				expected_row_count,
-				content_sha256,
-				baseline_verified_at,
-				created_at,
-				updated_at
-			FROM fpl.player_event_snapshot_publications
-			WHERE season_id = $1
+			SELECT publication.event_id, publication.revision,
+				publication.source_checked_at, publication.published_at,
+				publication.row_count, publication.expected_row_count,
+				publication.content_sha256, publication.baseline_verified_at,
+				publication.created_at, publication.updated_at,
+				coverage.actual_count, coverage.distinct_count
+			FROM fpl.player_event_snapshot_publications publication
+			CROSS JOIN LATERAL (
+				SELECT COUNT(*)::integer AS actual_count,
+					COUNT(DISTINCT snapshot.element_id) FILTER (WHERE snapshot.element_id > 0)::integer AS distinct_count
+				FROM fpl.player_event_snapshots snapshot
+				JOIN fpl.players player
+				  ON player.season_id = snapshot.season_id
+				 AND player.element_id = snapshot.element_id
+				JOIN fpl.teams team
+				  ON team.season_id = player.season_id
+				 AND team.team_id = player.team_id
+				WHERE snapshot.season_id = publication.season_id
+				  AND snapshot.event_id = publication.event_id
+			) coverage
+			WHERE publication.season_id = $1
 		`,
 	},
 	[READ_MODELS.fixtures]: {

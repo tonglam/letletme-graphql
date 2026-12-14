@@ -956,11 +956,14 @@ export const isValidEventLiveCheckpointPayload = (
 		eventLives.some((row) => row.eventId !== eventId) ||
 		typeof sha256 !== "string" ||
 		!/^[0-9a-f]{64}$/i.test(sha256) ||
-		integer(count) !== eventLives.length ||
-		integer(bytes) !== Buffer.byteLength(stable(eventLives), "utf8")
+		integer(count) !== eventLives.length
 	)
 		return false;
-	return hash(eventLives) === sha256.toLowerCase();
+	const payload = stable(eventLives);
+	return (
+		integer(bytes) === Buffer.byteLength(payload, "utf8") &&
+		createHash("sha256").update(payload, "utf8").digest("hex") === sha256.toLowerCase()
+	);
 };
 
 const isFixtureArray = (value: unknown): value is FixtureRow[] => {

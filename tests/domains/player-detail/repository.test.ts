@@ -192,6 +192,8 @@ function createContext(args: {
 		published_at: publishedAt,
 		row_count: core.players.length,
 		expected_row_count: core.players.length,
+		actual_count: core.players.length,
+		distinct_count: core.players.length,
 		baseline_verified_at: baselineVerifiedAt,
 	}));
 	const bundleRows = snapshotRows.map((row) => {
@@ -1315,7 +1317,7 @@ describe("playerDetailRepository", () => {
 			read: (table: Parameters<typeof originalRead>[0]) => {
 				if (table === "fpl.player_event_snapshot_bundles") {
 					bundleReads += 1;
-					if (bundleReads === 2) {
+					if (bundleReads === 1) {
 						return queryBuilder([], { message: "database unavailable" });
 					}
 				}
@@ -1326,7 +1328,7 @@ describe("playerDetailRepository", () => {
 		const detail = await playerDetailRepository.getPlayerDetail(context, 9, 3);
 		const redis = context.redis as unknown as TestRedis;
 
-		expect(bundleReads).toBe(2);
+		expect(bundleReads).toBe(1);
 		expect(detail?.totalPoints).toBeNull();
 		expect(detail?.dataAvailability.recentGameweeks).toMatchObject({
 			state: "FALLBACK",
@@ -1370,7 +1372,7 @@ describe("playerDetailRepository", () => {
 			read: (table: Parameters<typeof originalRead>[0]) => {
 				if (table === "fpl.player_event_snapshot_bundles") {
 					bundleReads += 1;
-					if (bundleReads === 2) return queryBuilder([]);
+					if (bundleReads === 1) return queryBuilder([]);
 				}
 				return originalRead(table);
 			},
@@ -1379,7 +1381,7 @@ describe("playerDetailRepository", () => {
 		const detail = await playerDetailRepository.getPlayerDetail(context, 9, 3);
 		const redis = context.redis as unknown as TestRedis;
 
-		expect(bundleReads).toBe(2);
+		expect(bundleReads).toBe(1);
 		expect(detail?.totalPoints).toBeNull();
 		expect(detail?.dataAvailability.seasonStats).toMatchObject({
 			state: "UNAVAILABLE",

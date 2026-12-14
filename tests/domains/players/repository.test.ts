@@ -123,18 +123,19 @@ describe("playersRepository core reads", () => {
 			read: (table: string) => {
 				readCount += 1;
 				const data =
-					readCount === 1 && table === "fpl.player_event_snapshot_bundles"
+					readCount === 1 && table === "fpl.player_event_snapshot_publications"
 						? [
 								{
-									element_id: 1,
+									actual_count: 1,
+									distinct_count: 1,
 									event_id: 1,
-									publication_revision: "stats-1",
-									publication_source_checked_at: new Date().toISOString(),
-									publication_published_at: new Date().toISOString(),
-									publication_row_count: 1,
-									publication_expected_row_count: 1,
+									revision: "stats-1",
+									source_checked_at: new Date().toISOString(),
+									published_at: new Date().toISOString(),
+									row_count: 1,
+									expected_row_count: 1,
 									publication_content_sha256: "a".repeat(64),
-									publication_baseline_verified_at: new Date().toISOString(),
+									baseline_verified_at: new Date().toISOString(),
 								},
 							]
 						: [{ total_points: 9, selected_by_percent: "4.2" }];
@@ -158,6 +159,11 @@ describe("playersRepository.getPlayersForPicker", () => {
 	it("keeps the pinned picker CTE chain syntactically flat", () => {
 		const source = readFileSync("src/domains/players/repository.ts", "utf8");
 		expect(source.match(/latest_market AS MATERIALIZED/g)).toHaveLength(1);
+		expect(source).toContain("market_rows AS MATERIALIZED");
+		expect(source).toContain("market.captured_at = latest.captured_at");
+		expect(source).toContain(
+			"LEFT JOIN market_rows market ON market.element_id = player.element_id"
+		);
 		expect(source).toContain("COALESCE(market.price, player.price) >= $6");
 		expect(source).toContain("COALESCE(market.price, player.price) <= $7");
 	});
@@ -456,18 +462,19 @@ describe("playersRepository top transfers", () => {
 				return (table: string) => {
 					readCount += 1;
 					const data =
-						readCount === 1 && table === "fpl.player_event_snapshot_bundles"
+						readCount === 1 && table === "fpl.player_event_snapshot_publications"
 							? [
 									{
-										element_id: 1,
+										actual_count: 1,
+										distinct_count: 1,
 										event_id: 1,
-										publication_revision: "stats-1",
-										publication_source_checked_at: new Date().toISOString(),
-										publication_published_at: new Date().toISOString(),
-										publication_row_count: 1,
-										publication_expected_row_count: 1,
+										revision: "stats-1",
+										source_checked_at: new Date().toISOString(),
+										published_at: new Date().toISOString(),
+										row_count: 1,
+										expected_row_count: 1,
 										publication_content_sha256: "a".repeat(64),
-										publication_baseline_verified_at: new Date().toISOString(),
+										baseline_verified_at: new Date().toISOString(),
 									},
 								]
 							: readCount === 3 && table === "fpl.player_event_snapshot_bundles"
@@ -527,18 +534,19 @@ describe("playersRepository top transfers", () => {
 			read: (table: string) => {
 				readCount += 1;
 				const data =
-					readCount === 1 && table === "fpl.player_event_snapshot_bundles"
+					readCount === 1 && table === "fpl.player_event_snapshot_publications"
 						? [
 								{
-									element_id: 1,
+									actual_count: 1,
+									distinct_count: 1,
 									event_id: 1,
-									publication_revision: "stats-1",
-									publication_source_checked_at: new Date().toISOString(),
-									publication_published_at: new Date().toISOString(),
-									publication_row_count: 1,
-									publication_expected_row_count: 1,
+									revision: "stats-1",
+									source_checked_at: new Date().toISOString(),
+									published_at: new Date().toISOString(),
+									row_count: 1,
+									expected_row_count: 1,
 									publication_content_sha256: "a".repeat(64),
-									publication_baseline_verified_at: new Date().toISOString(),
+									baseline_verified_at: new Date().toISOString(),
 								},
 							]
 						: [
