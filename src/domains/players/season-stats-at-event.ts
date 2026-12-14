@@ -112,18 +112,8 @@ type PublicationRow = {
 	row_count: number;
 	expected_row_count: number;
 	baseline_verified_at: string | Date | null;
-};
-
-type PlayerEventSnapshotBundleRow = {
-	event_id: number;
-	element_id: number;
-	publication_revision: string | number;
-	publication_source_checked_at: string | Date;
-	publication_published_at: string | Date;
-	publication_row_count: number;
-	publication_expected_row_count: number;
-	publication_content_sha256: string;
-	publication_baseline_verified_at: string | Date | null;
+	actual_count: number;
+	distinct_count: number;
 };
 
 const isoTimestamp = (value: string | Date | null | undefined): string | null => {
@@ -169,29 +159,16 @@ async function resolvePlayerStatsContextUncached(
 	}
 
 	let publication: PublicationRow | null;
-	let bundleRows: PlayerEventSnapshotBundleRow[];
 	try {
 		const result = await context.data
-			.read("fpl.player_event_snapshot_bundles")
+			.read<PublicationRow>("fpl.player_event_snapshot_publications")
 			.select(
-				"event_id, element_id, publication_revision, publication_source_checked_at, publication_published_at, publication_row_count, publication_expected_row_count, publication_content_sha256, publication_baseline_verified_at"
+				"event_id, revision, source_checked_at, published_at, row_count, expected_row_count, baseline_verified_at, actual_count, distinct_count"
 			)
 			.eq("event_id", event.id)
-			.limit(1000);
+			.limit(1);
 		if (result.error) throw result.error;
-		bundleRows = (result.data ?? []) as PlayerEventSnapshotBundleRow[];
-		const first = bundleRows[0];
-		publication = first
-			? {
-					event_id: first.event_id,
-					revision: first.publication_revision,
-					source_checked_at: first.publication_source_checked_at,
-					published_at: first.publication_published_at,
-					row_count: first.publication_row_count,
-					expected_row_count: first.publication_expected_row_count,
-					baseline_verified_at: first.publication_baseline_verified_at,
-				}
-			: null;
+		publication = result.data?.[0] ?? null;
 	} catch (error) {
 		context.logger.warn({ err: error, eventId: event.id }, "Player Stats publication unavailable");
 		return {
@@ -206,7 +183,7 @@ async function resolvePlayerStatsContextUncached(
 			expectedRowCount: 0,
 		};
 	}
-	if (!publication) {
+	if (!publication || publication.actual_count === 0) {
 		return {
 			scope: "CURRENT_SEASON",
 			season,
@@ -232,21 +209,10 @@ async function resolvePlayerStatsContextUncached(
 	if (
 		header.rowCount <= 0 ||
 		header.expectedRowCount <= 0 ||
-		header.rowCount !== header.expectedRowCount
+		header.rowCount !== header.expectedRowCount ||
+		publication.actual_count !== header.expectedRowCount ||
+		publication.distinct_count !== header.expectedRowCount
 	) {
-		return publicationContext(season, event.id, publication, "INCOMPLETE");
-	}
-
-	try {
-		const ids = bundleRows
-			.map((row) => Number(row.element_id))
-			.filter((id) => Number.isSafeInteger(id) && id > 0);
-		const uniqueIds = new Set(ids);
-		if (ids.length !== header.expectedRowCount || uniqueIds.size !== header.expectedRowCount) {
-			return publicationContext(season, event.id, publication, "INCOMPLETE");
-		}
-	} catch (error) {
-		context.logger.warn({ err: error, eventId: event.id }, "Player Stats rows unavailable");
 		return publicationContext(season, event.id, publication, "INCOMPLETE");
 	}
 

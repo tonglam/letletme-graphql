@@ -25,6 +25,28 @@ const clientFor = (executor: QueryExecutor): ReadModelClient =>
 	new ReadModelClient(executor, { seasonId: 2026, seasonCode: "2627" });
 
 describe("Data Platform read client", () => {
+	it("measures joined player coverage for the requested season and event in a single header query", async () => {
+		const { executor, queries } = makeExecutor();
+		await clientFor(executor)
+			.read("fpl.player_event_snapshot_publications")
+			.select("event_id, actual_count, distinct_count")
+			.eq("event_id", 15)
+			.limit(1);
+
+		expect(queries).toHaveLength(1);
+		const { text, values } = queries[0];
+		expect(values).toEqual([2026, 15]);
+		expect(text).toContain("publication.season_id = $1");
+		expect(text).toContain('"event_id" = $2');
+		expect(text).toContain("snapshot.season_id = publication.season_id");
+		expect(text).toContain("snapshot.event_id = publication.event_id");
+		expect(text).toContain("player.element_id = snapshot.element_id");
+		expect(text).toContain("team.team_id = player.team_id");
+		expect(text).toContain(
+			"COUNT(DISTINCT snapshot.element_id) FILTER (WHERE snapshot.element_id > 0)"
+		);
+	});
+
 	it("binds season, filters, and OR values without interpolating caller input", async () => {
 		const { executor, queries } = makeExecutor([{ id: 1 }]);
 		const maliciousValue = "1 OR TRUE --";

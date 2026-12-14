@@ -222,6 +222,13 @@ export const buildPlayerPickerSql = (sort: Exclude<PlayerPickerSort, "AUTO">): s
 		  AND ($12::date IS NOT NULL OR captured_at >= NOW() - INTERVAL '36 hours')
 		ORDER BY snapshot_date DESC, captured_at DESC
 		LIMIT 1
+	), market_rows AS MATERIALIZED (
+		SELECT market.element_id, market.price, market.selected_by_percent
+		FROM fpl.player_market_snapshots market
+		JOIN latest_market latest
+		  ON market.snapshot_date = latest.snapshot_date
+		 AND market.captured_at = latest.captured_at
+		WHERE market.season_id = $1
 	), picker_rows AS MATERIALIZED (
 		SELECT
 			player.element_id AS id,
@@ -250,12 +257,7 @@ export const buildPlayerPickerSql = (sort: Exclude<PlayerPickerSort, "AUTO">): s
 		 AND event_stats.event_id = $2
 		 AND event_stats_publication.season_id = event_stats.season_id
 		 AND event_stats_publication.event_id = event_stats.event_id
-		LEFT JOIN latest_market latest ON TRUE
-		LEFT JOIN fpl.player_market_snapshots market
-		  ON market.season_id = player.season_id
-		 AND market.element_id = player.element_id
-		 AND market.snapshot_date = latest.snapshot_date
-		 AND market.captured_at = latest.captured_at
+		LEFT JOIN market_rows market ON market.element_id = player.element_id
 		WHERE player.season_id = $1
 		  AND EXISTS (SELECT 1 FROM pinned_core)
 		  AND ($3::text IS NULL OR player.web_name ILIKE '%' || $3 || '%')

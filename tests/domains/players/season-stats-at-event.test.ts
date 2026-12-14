@@ -61,6 +61,8 @@ const installPlayerStatsReads = (
 		published_at: publishedAt,
 		row_count: core.players.length,
 		expected_row_count: core.players.length,
+		actual_count: core.players.length,
+		distinct_count: core.players.length,
 		baseline_verified_at: baselineVerifiedAt === undefined ? publishedAt : baselineVerifiedAt,
 	}));
 	const snapshots = Array.from({ length: maxEvent }, (_, index) =>
@@ -96,6 +98,38 @@ const installPlayerStatsReads = (
 };
 
 describe("resolvePlayerStatsContext", () => {
+	it("rejects missing, duplicate or excess joined players even when the header reports full coverage", async () => {
+		const core = buildTestCoreData(3);
+		const n = core.players.length;
+		for (const [actual, distinct] of [
+			[n - 1, n - 1],
+			[n, n - 1],
+			[n + 1, n],
+			[n, undefined],
+		]) {
+			const context = buildSnapshotContext(new TestRedis(buildCorePublication("2627", 7, core)));
+			const stamp = new Date().toISOString();
+			context.data = {
+				read: (table: string) => {
+					expect(table).toBe("fpl.player_event_snapshot_publications");
+					return queryBuilder([
+						{
+							event_id: 3,
+							revision: "11",
+							source_checked_at: stamp,
+							published_at: stamp,
+							row_count: n,
+							expected_row_count: n,
+							actual_count: actual,
+							distinct_count: distinct,
+						},
+					]);
+				},
+			} as never;
+			expect((await resolvePlayerStatsContext(context)).status).toBe("INCOMPLETE");
+		}
+	});
+
 	it("shares one in-flight publication check for default and explicit bounds resolving to the same event", async () => {
 		const core = buildTestCoreData(3);
 		const context = buildSnapshotContext(new TestRedis(buildCorePublication("2627", 7, core)));
