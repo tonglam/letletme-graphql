@@ -89,7 +89,35 @@ const RECENT_GAMEWEEKS_SQL = `
 	ORDER BY ids.element_id, recent.event_id DESC
 `;
 
+// Always select the current checkpoint headers. Hash the actual stored JSONB,
+// independently of the producer checksum, before omitting any unchanged bytes.
+// Only the five selected rows incur hashing, even in a long season.
+const RECENT_CHECKPOINTS_SQL = `
+	WITH recent AS MATERIALIZED (
+		SELECT DISTINCT ON (event_id) event_id, publication_id, generation, state,
+			source_checked_at, checkpointed_at, event_live, event_live_sha256,
+			event_live_count, event_live_bytes
+		FROM competition.live_points_publication_checkpoints
+		WHERE season_id = $1 AND checkpointed_at IS NOT NULL AND event_id <= $2
+		ORDER BY event_id DESC, generation DESC
+		LIMIT $3
+	), hashed AS MATERIALIZED (
+		SELECT recent.*, encode(sha256(convert_to(event_live::text, 'UTF8')), 'hex') AS payload_digest
+		FROM recent
+	)
+	SELECT event_id, publication_id, generation, state, source_checked_at,
+		checkpointed_at, event_live_sha256, event_live_count, event_live_bytes, payload_digest,
+		CASE WHEN payload_digest = ANY($4::text[]) THEN NULL ELSE event_live END AS event_live
+	FROM hashed
+	ORDER BY event_id DESC
+`;
+
 export const PLAYER_DETAIL_DATA_SQL_CONTRACT: readonly DataSqlContractProbe[] = [
+	{
+		name: "player-detail.recent-checkpoints",
+		sql: RECENT_CHECKPOINTS_SQL,
+		values: [1, 3, RECENT_GAMEWEEK_LIMIT, []],
+	},
 	{ name: "player-detail.latest-markets", sql: LATEST_MARKETS_SQL, values: [1, [1, 2]] },
 	{
 		name: "player-detail.teams-as-of",
@@ -270,11 +298,22 @@ type RecentGameweekCheckpointRow = {
 	state: string | null;
 	source_checked_at: string | Date | null;
 	checkpointed_at: string | Date | null;
+	payload_digest: string | null;
 	event_live: unknown;
 	event_live_sha256: string | null;
 	event_live_count: number | string | null;
 	event_live_bytes: number | string | null;
 };
+
+// Keep only the last validated five payloads. A request captures its own
+// reference so overlapping reads cannot evict an in-flight query's inputs.
+let verifiedCheckpoints:
+	| {
+			seasonId: number;
+			expiresAt: number;
+			rows: RecentGameweekCheckpointRow[];
+	  }
+	| undefined;
 
 type RecentGameweekAuthority = Readonly<{
 	status: "READY" | "MISSING" | "INVALID" | "FAILED";
@@ -424,7 +463,10 @@ const parseCheckpointTimestamp = (value: string | Date | null): string | null =>
 	return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
 };
 
-const checkpointIsValid = (row: RecentGameweekCheckpointRow): boolean =>
+const checkpointIsValid = (
+	row: RecentGameweekCheckpointRow,
+	reused?: RecentGameweekCheckpointRow
+): boolean =>
 	Number.isSafeInteger(row.event_id) &&
 	row.event_id > 0 &&
 	typeof row.publication_id === "string" &&
@@ -438,13 +480,20 @@ const checkpointIsValid = (row: RecentGameweekCheckpointRow): boolean =>
 	parsePositiveInteger(row.event_live_bytes) !== null &&
 	typeof row.state === "string" &&
 	CHECKPOINT_STATES.has(row.state) &&
-	isValidEventLiveCheckpointPayload(
-		row.event_live,
-		row.event_id,
-		row.event_live_sha256,
-		row.event_live_count,
-		row.event_live_bytes
-	);
+	typeof row.payload_digest === "string" &&
+	PUBLICATION_SHA_PATTERN.test(row.payload_digest) &&
+	(reused
+		? reused.event_id === row.event_id &&
+			reused.event_live_sha256 === row.event_live_sha256 &&
+			reused.event_live_count === row.event_live_count &&
+			reused.event_live_bytes === row.event_live_bytes
+		: isValidEventLiveCheckpointPayload(
+				row.event_live,
+				row.event_id,
+				row.event_live_sha256,
+				row.event_live_count,
+				row.event_live_bytes
+			));
 
 const parsedInteger = (value: unknown): number | null | undefined => {
 	if (value === null) return null;
@@ -574,31 +623,43 @@ const loadRecentGameweekAuthority = async (
 					eventId < eventSnapshot.currentEventId);
 			return historical ? undefined : expectedPlayerIds;
 		};
-		const { data, error } = await context.data
-			.read("competition.live_points_publication_checkpoints")
-			.select(
-				"event_id, publication_id, generation, state, source_checked_at, checkpointed_at, event_live, event_live_sha256, event_live_count, event_live_bytes"
-			)
-			.lte("event_id", statsContext.asOfEventId)
-			.order("event_id", { ascending: false })
-			.limit(RECENT_GAMEWEEK_LIMIT);
-		if (error) return { status: "FAILED", revision: null, sourceCheckedAt: null, headers: [] };
-		const rawHeaders = (data ?? []) as RecentGameweekCheckpointRow[];
+		const { seasonId } = context.currentSeason;
+		const previous =
+			verifiedCheckpoints?.seasonId === seasonId && verifiedCheckpoints.expiresAt > Date.now()
+				? verifiedCheckpoints
+				: undefined;
+		const { rows: rawHeaders } = await context.database.query<RecentGameweekCheckpointRow>(
+			RECENT_CHECKPOINTS_SQL,
+			[
+				seasonId,
+				statsContext.asOfEventId,
+				RECENT_GAMEWEEK_LIMIT,
+				previous?.rows.map((row) => row.payload_digest) ?? [],
+			]
+		);
 		if (rawHeaders.length === 0)
 			return { status: "MISSING", revision: null, sourceCheckedAt: null, headers: [] };
 		if (!rawHeaders.some((row) => row.event_id === statsContext.asOfEventId))
 			return { status: "MISSING", revision: null, sourceCheckedAt: null, headers: [] };
-		if (
-			rawHeaders.some((row) => {
-				if (!checkpointIsValid(row)) return true;
-				const expected = expectedPlayerIdsForEvent(row.event_id);
-				return (
-					expected !== undefined &&
-					!hasCompleteEventLiveRoster(row.event_live as EventLiveRow[], expected)
-				);
-			})
-		)
-			return { status: "INVALID", revision: null, sourceCheckedAt: null, headers: [] };
+		for (const row of rawHeaders) {
+			const reused =
+				row.event_live === null
+					? previous?.rows.find((prior) => prior.payload_digest === row.payload_digest)
+					: undefined;
+			if (!checkpointIsValid(row, reused)) {
+				return { status: "INVALID", revision: null, sourceCheckedAt: null, headers: [] };
+			}
+			if (reused) row.event_live = reused.event_live;
+			const expected = expectedPlayerIdsForEvent(row.event_id);
+			if (expected && !hasCompleteEventLiveRoster(row.event_live as EventLiveRow[], expected)) {
+				return { status: "INVALID", revision: null, sourceCheckedAt: null, headers: [] };
+			}
+		}
+		verifiedCheckpoints = {
+			seasonId,
+			expiresAt: previous?.expiresAt ?? Date.now() + QUERY_CACHE_TTL_SECONDS.HISTORICAL * 1000,
+			rows: rawHeaders,
+		};
 		const sourceCheckedAt =
 			rawHeaders
 				.map((row) => parseCheckpointTimestamp(row.source_checked_at))

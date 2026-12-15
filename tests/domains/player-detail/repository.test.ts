@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import {
 	playerDetailCacheKey,
@@ -106,6 +106,8 @@ function createContext(args: {
 	publishedAt?: string;
 	baselineVerifiedAt?: string | null;
 	recentAuthority?: boolean;
+	checkpointTransfers?: number[];
+	checkpointOverride?: (row: Record<string, unknown>) => void;
 }) {
 	const fromCalls = args.fromCalls ?? [];
 	const explicitCurrent = Number(args.currentEvent?.id);
@@ -301,6 +303,31 @@ function createContext(args: {
 	} as never;
 	context.database = {
 		query: async (sql: string, values: unknown[]) => {
+			if (sql.includes("FROM competition.live_points_publication_checkpoints")) {
+				const table = "competition.live_points_publication_checkpoints";
+				fromCalls.push(table);
+				const known = values[3] as string[];
+				const rows = ((tables[table] ?? []) as Record<string, unknown>[])
+					.filter(
+						(row) =>
+							Number(row.event_id) <= Number(values[1]) &&
+							row.checkpointed_at !== null &&
+							row.checkpointed_at !== undefined
+					)
+					.sort((a, b) => Number(b.event_id) - Number(a.event_id))
+					.slice(0, Number(values[2]))
+					.map((row): Record<string, unknown> => {
+						const copy = structuredClone(row);
+						args.checkpointOverride?.(copy);
+						const digest = createHash("sha256")
+							.update(JSON.stringify(copy.event_live))
+							.digest("hex");
+						if (known.includes(digest)) copy.event_live = null;
+						return { ...copy, payload_digest: digest };
+					});
+				args.checkpointTransfers?.push(rows.filter((row) => row.event_live !== null).length);
+				return { rows };
+			}
 			if (sql.includes("LATERAL")) {
 				const table = [
 					"fpl.player_market_snapshots",
@@ -594,6 +621,81 @@ describe("playerDetailRepository", () => {
 		expect(
 			fromCalls.filter((table) => table === "competition.live_points_publication_checkpoints")
 		).toHaveLength(1);
+	});
+
+	it("reuses verified bytes across requests but always reads the current checkpoint and projections", async () => {
+		const transfers: number[] = [];
+		const read = async (
+			points: number,
+			change?: (row: Record<string, unknown>) => void,
+			seasonOffset = 0
+		) => {
+			const context = createContext({
+				currentEvent: { id: 3, isCurrent: true, finished: false },
+				checkpointTransfers: transfers,
+				checkpointOverride: change,
+				tables: {
+					"fpl.player_market_snapshots": [marketRow()],
+					"fpl.player_event_snapshot_bundles": [{ element_id: 9, event_id: 3 }],
+					"fpl.player_gameweek_stats": [
+						{
+							event_id: 3,
+							total_points: points,
+							minutes: 90,
+							starts: true,
+							goals_scored: 1,
+							assists: 0,
+							clean_sheets: 1,
+							saves: 0,
+							bonus: 2,
+							bps: 31,
+						},
+					],
+					"fpl.fixtures": [fixtureRow()],
+				},
+			});
+			if (seasonOffset)
+				context.currentSeason = {
+					...context.currentSeason,
+					seasonId: context.currentSeason.seasonId + seasonOffset,
+				};
+			return playerDetailRepository.getPlayerDetail(context, 9, 3);
+		};
+		const first = await read(17);
+		const second = await read(17);
+		expect(first?.dataAvailability.recentGameweeks.state).toBe("READY");
+		expect(second?.recentGameweeks).toEqual(first?.recentGameweeks);
+		expect(transfers).toEqual([1, 0]);
+		for (const field of ["event_live_count", "event_live_bytes", "event_live_sha256", "state"]) {
+			const bad = await read(17, (row) => {
+				row[field] = field === "event_live_sha256" ? "a".repeat(64) : "1";
+			});
+			expect(bad?.dataAvailability.recentGameweeks.reasonCode).toBe(
+				"recent_gameweeks_publication_invalid"
+			);
+		}
+		const corrupt = await read(17, (row) => {
+			(row.event_live as unknown[]).pop();
+		});
+		expect(corrupt?.dataAvailability.recentGameweeks.reasonCode).toBe(
+			"recent_gameweeks_publication_invalid"
+		);
+		expect(transfers.at(-1)).toBe(1);
+		const changed = await read(18);
+		expect(changed?.recentGameweeks[0]?.totalPoints).toBe(18);
+		expect(transfers.at(-1)).toBe(1);
+		const reused = await read(18);
+		expect(reused?.recentGameweeks).toEqual(changed?.recentGameweeks);
+		expect(transfers.at(-1)).toBe(0);
+		const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 3_601_000);
+		try {
+			await read(18);
+			expect(transfers.at(-1)).toBe(1);
+		} finally {
+			clock.mockRestore();
+		}
+		await read(18, undefined, 1);
+		expect(transfers.at(-1)).toBe(1);
 	});
 
 	it("fails closed when a checkpoint event is missing from the player rows", async () => {
